@@ -44,6 +44,11 @@ pub(crate) fn sample() -> &'static [u8] {
     })
 }
 
+/// The default object as the owner's: one mapping for every Instance.
+pub(crate) fn owner() -> OwnerPolicy {
+    OwnerPolicy::new(DEFAULT).expect("the default owner object loads")
+}
+
 /// The table the sample writes with no input: LRU walk, share 3, no auto
 /// share, no KV observation and no state row.
 fn sample_table() -> crate::engine::policy::abi::Placement {
@@ -246,6 +251,34 @@ fn an_absent_refused_or_empty_plan_has_no_builtin_replacement() {
     policy.object.entry = empty;
     assert_eq!(sizing(&policy, &queue, &request, 16), abi::Plan::default());
     assert!(policy.order(&mut ready, &mut work, order).unwrap().is_none());
+}
+
+#[test]
+fn an_owner_object_decides_the_cross_instance_schedule_and_swaps_without_a_rebuild() {
+    use crate::engine::{owner_loop::Candidate, policy::schedule::{Class, Table}};
+    // 7d2da608a's count-6 Steps: a 5 ms decode Step with a token due in 10 ms beside a 30 ms prefill Step.
+    let held = crate::gpu::runlist::Runlists::of([crate::gpu::channel::Engine::Compute; 2].into_iter());
+    let (now, ms) = (1u64 << 40, 1_000_000u64);
+    let decode: Candidate = Candidate { id: 1, step_ns: 5 * ms, observed: 1, deadlines: (Some(now + 10 * ms), Some(now + 10 * ms)), ..Candidate::default() };
+    let prefill = Candidate { id: 2, class: Class::Batch, deadlines: (Some(now + 1000 * ms), Some(now + 1000 * ms)), ..decode };
+    let posts = |installed: &mut OwnerPolicy, step_ns, observed| {
+        let mut all = [decode, Candidate { step_ns, observed, ..prefill }];
+        let plan = Table::DEFAULT.choose(installed, &mut all, &held, now);
+        assert!(all[0].dispatch, "the decode Step is never held");
+        (all[1].dispatch, plan.is_some())
+    };
+    let mut installed = owner();
+    assert_eq!(posts(&mut installed, 30 * ms, 1), (false, true), "the default holds the prefill Step and raises the decode runlist");
+    installed = OwnerPolicy::new(sample()).unwrap();
+    assert_eq!(posts(&mut installed, 30 * ms, 1), (true, false), "the sample never holds and raises nothing");
+    installed = owner();
+    assert_eq!(posts(&mut installed, 30 * ms, 1), (false, true), "the default's hold comes back");
+    assert!(posts(&mut installed, 2 * ms, 2).0, "a shorter Step takes the baseline at once");
+    assert!(posts(&mut installed, 30 * ms, 3).0, "a longer one moves it an eighth: 5.5 ms ends before the token is due");
+    extern "C" fn beyond(c: *mut abi::Context) -> i32 { unsafe { (*(*c).schedule).high = 5; } abi::OK }
+    installed.object.entry = beyond;
+    assert_eq!(posts(&mut installed, 30 * ms, 4), (true, false), "a refused High posts every free channel and moves no runlist");
+    assert_eq!(installed.refusals, 1);
 }
 
 #[test]

@@ -97,6 +97,9 @@ pub enum Route {
     PolicyObject {
         instance: u64,
     },
+    /// `POST /modelos/control/owner-object`: the owner's object for decisions
+    /// that span Instances, installed at the next pass.
+    OwnerObject,
     Policy {
         instance: u64,
         policy: crate::engine::Policy,
@@ -224,6 +227,7 @@ fn route_of(method: &str, path: &str) -> Option<Route> {
                 (match method { "POST" => Train(id), "DELETE" => CancelTraining(id), _ => Training(id) }, "GET, HEAD, POST, DELETE")
             }
             ("policy-object", Some(id)) => (PolicyObject { instance: instance_id(id)? }, "POST"),
+            ("owner-object", None) => (OwnerObject, "POST"),
             ("policy", Some(operand)) => {
                 let (id, name) = operand.split_once('/')?;
                 (Policy { instance: instance_id(id)?, policy: crate::engine::Policy::named(name.as_bytes())? }, "POST")

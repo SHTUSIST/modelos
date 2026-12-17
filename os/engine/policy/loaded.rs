@@ -404,6 +404,52 @@ impl Policy {
 
 }
 
+/// The owner's object: the decisions that span Instances (`HOOK_SCHEDULE`),
+/// one mapping for all of them. A control-port install replaces it between
+/// passes (`owner_loop::install`), and the replacement starts with nothing
+/// the last one kept.
+pub struct OwnerPolicy {
+    object: Loaded,
+    /// This call's contenders and the last call's, each carrying the words
+    /// the object kept for its id; an id absent from a call drops its words.
+    view: alloc::vec::Vec<abi::Contender>,
+    last: alloc::vec::Vec<abi::Contender>,
+    /// Calls the object refused, or whose output broke the contract.
+    pub refusals: u64,
+}
+
+impl OwnerPolicy {
+    pub fn new(bytes: &[u8]) -> crate::Result<Self> {
+        Ok(Self { object: Loaded::new(bytes)?, view: Default::default(), last: Default::default(), refusals: 0 })
+    }
+    /// Bytes the object's segments occupy.
+    pub fn bytes(&self) -> usize {
+        self.object._object.map_len()
+    }
+    /// The schedule hook over `view`: the contenders with their dispatch
+    /// bits, and the one whose Compute runlist runs High. `None` when the
+    /// object does not serve it or refuses, or its High is no contender on a
+    /// Compute runlist.
+    pub(crate) fn schedule(&mut self, view: impl Iterator<Item = abi::Contender>, now: u64) -> Option<(&[abi::Contender], Option<usize>)> {
+        core::mem::swap(&mut self.view, &mut self.last);
+        self.view.clear();
+        self.view.extend(view.map(|c| abi::Contender { kept: self.last.iter().find(|l| l.id == c.id).map_or([0; 2], |l| l.kept), ..c }));
+        if !self.object.serves(abi::HOOK_SCHEDULE) {
+            return None;
+        }
+        let mut schedule = abi::Schedule { contenders: self.view.as_mut_ptr(), len: self.view.len() as u32, now, high: -1 };
+        let mut context = abi::Context { hooks: abi::HOOK_SCHEDULE, schedule: &mut schedule, ..Default::default() };
+        let decided = (self.object.entry)(&mut context) == abi::OK;
+        // The loaded object's output crosses the boundary once, before any indexing.
+        let high = usize::try_from(schedule.high).ok();
+        if !decided || schedule.high < -1 || high.is_some_and(|at| self.view.get(at).is_none_or(|c| c.compute == 0)) {
+            self.refusals += 1;
+            return None;
+        }
+        Some((&self.view, high))
+    }
+}
+
 /// Retained staging for the model counters and movable KV destinations.
 #[derive(Default)]
 pub struct Inputs {

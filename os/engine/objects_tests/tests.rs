@@ -759,23 +759,6 @@ fn the_default_loaded_join_publishes_once_before_step_preparation() {
     assert_eq!(joined.poll_step(&mut [None; 4], 0), Ok(Some(1)));
 }
 
-/// The Step baseline: the first Step sets it, a shorter Step takes it at
-/// once, a longer one moves it an eighth of the way.
-#[test]
-fn step_baseline_follows_short_steps_and_damps_long_ones() {
-    assert_eq!(step_baseline(0, 800), 800, "the first Step sets it");
-    assert_eq!(step_baseline(800, 800), 800);
-    assert_eq!(step_baseline(800, 300), 300, "a shorter Step takes it at once");
-    assert_eq!(step_baseline(800, 1600), 900, "a longer Step moves it an eighth");
-    assert_eq!(step_baseline(100, 100_000), 100 + 99_900 / 8);
-    let mut held = 1000;
-    for _ in 0..4 {
-        let next = step_baseline(held, 1_000_000);
-        assert!(next > held && next < 1_000_000);
-        held = next;
-    }
-}
-
 #[test]
 fn deadlines_come_from_the_requests_still_producing() {
     let mut c = instance(Policy::Deadline, 2);

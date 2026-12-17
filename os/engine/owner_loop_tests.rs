@@ -2,7 +2,7 @@
 extern crate std;
 
 use super::*;
-use crate::engine::policy::Observation;
+use crate::engine::policy::{loaded::tests::owner, Observation};
 use crate::engine::objects::tests::{finish_park, instance, served, wake, TestInstance};
 use crate::engine::objects::{Admission, InstanceState};
 use crate::gpu::runlist::{Priority, Runlists};
@@ -24,8 +24,8 @@ fn serving(output: u32) -> TestInstance {
 fn refs<'a>(candidates: &[Candidate], all: &'a mut BTreeMap<u64, TestInstance>, reverse: bool) -> Vec<Candidate<&'a mut Instance<'static>>> {
     let instances = all.values_mut().map(|held| &mut **held);
     let bind = |(candidate, instance): (&Candidate, _)| {
-        let Candidate { id, class, state, channel, in_flight, dispatch, step_ns, deadlines, .. } = *candidate;
-        Candidate { id, class, state, channel, in_flight, dispatch, step_ns, deadlines, instance }
+        let Candidate { id, class, state, channel, in_flight, dispatch, step_ns, observed, deadlines, .. } = *candidate;
+        Candidate { id, class, state, channel, in_flight, dispatch, step_ns, observed, deadlines, instance }
     };
     if reverse { candidates.iter().zip(instances.rev()).map(bind).collect() }
     else { candidates.iter().zip(instances).map(bind).collect() }
@@ -52,7 +52,7 @@ fn the_first_ready_instance_posts_without_a_preexisting_step() {
         &mut borrowed,
         &mut events,
         &Runlists::empty(),
-        &crate::engine::policy::schedule::Table::DEFAULT,
+        &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
         &mut 0,
         100,
     )
@@ -66,7 +66,7 @@ fn the_first_ready_instance_posts_without_a_preexisting_step() {
         &mut refs(&candidates, &mut held, true),
         &mut events,
         &Runlists::empty(),
-        &crate::engine::policy::schedule::Table::DEFAULT,
+        &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
         &mut 0,
         130,
     )
@@ -78,7 +78,7 @@ fn the_first_ready_instance_posts_without_a_preexisting_step() {
         &mut refs(&candidates, &mut held, true),
         &mut events,
         &Runlists::empty(),
-        &crate::engine::policy::schedule::Table::DEFAULT,
+        &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
         &mut 0,
         160,
     ).unwrap();
@@ -89,7 +89,7 @@ fn the_first_ready_instance_posts_without_a_preexisting_step() {
         &mut refs(&candidates, &mut held, true),
         &mut events,
         &Runlists::empty(),
-        &crate::engine::policy::schedule::Table::DEFAULT,
+        &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
         &mut 0,
         190,
     ).unwrap();
@@ -108,14 +108,14 @@ fn a_pass_consumes_pacing_and_publishes_the_hardware_schedule() {
     candidates[0].class = crate::engine::policy::schedule::Class::Batch;
     let runlists = Runlists::of([Engine::Compute; 2].into_iter());
     let pass = pass(&mut refs(&candidates, &mut held, true), &mut [None; EVENTS],
-        &runlists, &Table::DEFAULT, &mut 0, 5).unwrap();
+        &runlists, &Table::DEFAULT, &mut owner(), &mut 0, 5).unwrap();
     assert_eq!(pass.posted, 1);
     assert!(held[&1].step_in_flight() && !held[&2].step_in_flight());
     let planned = pass.schedule.unwrap();
     assert_eq!(planned.get(0).unwrap().priority, crate::gpu::runlist::Priority::High);
     assert_eq!(planned.get(1).unwrap().priority, crate::gpu::runlist::Priority::Low);
     let next = super::pass(&mut refs(&candidates, &mut held, true), &mut [None; EVENTS],
-        &planned, &Table::DEFAULT, &mut 0, 6).unwrap();
+        &planned, &Table::DEFAULT, &mut owner(), &mut 0, 6).unwrap();
     assert!(next.posted > 0 && held[&2].step_in_flight());
 }
 
@@ -134,7 +134,7 @@ fn a_parked_instance_posts_nothing_and_its_wake_posts_its_first_request() {
         &mut refs(&candidates, &mut held, false),
         &mut events,
         &Runlists::empty(),
-        &crate::engine::policy::schedule::Table::DEFAULT,
+        &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
         &mut cursor,
         100,
     )
@@ -160,7 +160,7 @@ fn a_parked_instance_posts_nothing_and_its_wake_posts_its_first_request() {
         &mut borrowed,
         &mut events,
         &Runlists::empty(),
-        &crate::engine::policy::schedule::Table::DEFAULT,
+        &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
         &mut cursor,
         130,
     )
@@ -182,7 +182,7 @@ fn a_later_post_error_preserves_only_this_pass_s_fenced_events() {
         &mut refs(&candidates, &mut held, false),
         &mut events,
         &Runlists::empty(),
-        &crate::engine::policy::schedule::Table::DEFAULT,
+        &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
         &mut 0,
         1,
     );
@@ -195,7 +195,7 @@ fn a_later_post_error_preserves_only_this_pass_s_fenced_events() {
         &mut refs(&candidates, &mut held, false),
         &mut events,
         &Runlists::empty(),
-        &crate::engine::policy::schedule::Table::DEFAULT,
+        &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
         &mut 0,
         2,
     )
@@ -208,7 +208,7 @@ fn an_instance_is_blocked_only_by_another_in_flight_step_on_its_channel() {
     let mine = candidate(1, 0, 1);
     let dispatch = |mine, other| {
         let mut all = [mine, other];
-        crate::engine::policy::schedule::Table::DEFAULT.choose(&mut all, &Runlists::empty(), 0);
+        crate::engine::policy::schedule::Table::DEFAULT.choose(&mut owner(), &mut all, &Runlists::empty(), 0);
         all[0].dispatch
     };
     for (other, allowed) in [(mine, true), (candidate(2, 0, 1), false),
@@ -242,7 +242,7 @@ fn a_pass_keeps_collection_order_and_each_requests_sequence() {
     let mut events = [None; EVENTS];
     for sequence in 1..=2 {
         let done = pass(&mut refs(&candidates, &mut held, false), &mut events,
-            &Runlists::empty(), &crate::engine::policy::schedule::Table::DEFAULT,
+            &Runlists::empty(), &crate::engine::policy::schedule::Table::DEFAULT, &mut owner(),
             &mut 0, sequence as u64).unwrap();
         let order: std::vec::Vec<_> = events[..done.events].iter().flatten()
             .map(|event| (event.session, event.request, event.sequence, event.terminal)).collect();
@@ -269,7 +269,7 @@ fn admit_takes_a_request_through_the_plan_and_rejects_what_the_instance_would() 
 /// Run `post_ranked` with channel-as-runlist ranks (-1 has none), High on
 /// channel 0 and Low otherwise. Return the order and total, one Step per post.
 fn ranked_order(all: &mut [Candidate], cursor: &mut u64) -> (std::vec::Vec<u64>, usize) {
-    crate::engine::policy::schedule::Table::DEFAULT.choose(all, &Runlists::empty(), 0);
+    crate::engine::policy::schedule::Table::DEFAULT.choose(&mut owner(), all, &Runlists::empty(), 0);
     let mut order = std::vec::Vec::new();
     let posted = post_ranked(
         all,
