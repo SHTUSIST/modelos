@@ -14,7 +14,7 @@ const _: &str = env!("CARGO_MANIFEST_DIR");
 
 /// The ABI's version. A loader refuses a policy built for a different one:
 /// the tables' layout is the contract.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 /// OK, and the tables it was handed are the ones the mechanism reads now.
 pub const OK: i32 = 0;
@@ -37,6 +37,9 @@ pub const HOOK_DRAFT: u32 = 4;
 pub const HOOK_JOIN: u32 = 8;
 pub const HOOK_ROUTE: u32 = 16;
 pub const HOOK_PLAN: u32 = 32;
+/// The owner's cross-Instance Step schedule (`Schedule`), asked only of the
+/// owner's own object.
+pub const HOOK_SCHEDULE: u32 = 64;
 
 /// One mechanism's counter row: what the model reported of one Object's own
 /// accesses, not every access and not an ownership grant.
@@ -215,6 +218,51 @@ pub struct Batch {
     pub len: u32,
     pub order: RowPolicy,
     pub first: u32,
+}
+
+/// One Instance the owner may post a Step for, as `HOOK_SCHEDULE` sees it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Contender {
+    pub id: u64,
+    /// Latency = 0, Batch = 1.
+    pub class: u32,
+    /// Ready or Quiescing: it may post.
+    pub ready: u32,
+    /// Its Step's device channel; -1 when the Step may take the captured path.
+    pub channel: i32,
+    /// Its Steps that have not fenced.
+    pub in_flight: u32,
+    /// Its channel's runlist serves the Compute engine.
+    pub compute: u32,
+    /// The object writes nonzero to let it post now. The owner still holds it
+    /// back while another Step runs on a channel it shares.
+    pub dispatch: u32,
+    /// The owner-measured post-to-fence time of its last Step that emitted,
+    /// and how many such Steps it has measured.
+    pub step_ns: u64,
+    pub observed: u64,
+    /// Its earliest token deadline and earliest one still on time; 0 for none.
+    pub due_first: u64,
+    pub due_next: u64,
+    /// Bit c: its runlist preempts channel c's on the device, both runlist
+    /// priority and compute preemption enabled.
+    pub preempts: u64,
+    /// The object's own words for it: zero the first time it is seen, then
+    /// what the object wrote the call before.
+    pub kept: [u64; 2],
+}
+
+/// `HOOK_SCHEDULE`'s table: every contender in, the dispatch bits and the
+/// contender whose Compute runlist runs High out.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Schedule {
+    pub contenders: *mut Contender,
+    pub len: u32,
+    pub now: u64,
+    /// An index into `contenders`, or -1 for no change of runlist priority.
+    pub high: i32,
 }
 
 /// The placement table a mechanism reads. No `Option`, so a policy writes
@@ -466,6 +514,8 @@ pub struct Context {
     pub budget: u64,
     pub plan: Plan,
     pub batch: *mut Batch,
+    /// The owner's schedule table when `HOOK_SCHEDULE` is set.
+    pub schedule: *mut Schedule,
 }
 
 impl Default for Context {
@@ -495,6 +545,7 @@ impl Default for Context {
             budget: 0,
             plan: Plan::default(),
             batch: core::ptr::null_mut(),
+            schedule: core::ptr::null_mut(),
         }
     }
 }

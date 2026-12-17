@@ -12,9 +12,10 @@
 /// The event a pass publishes; public because the serving stage frames it.
 pub use crate::engine::objects::Event;
 use crate::engine::objects::{Admission, Handle, Instance, InstanceState};
+use crate::engine::policy::loaded::OwnerPolicy;
 use crate::gpu::runlist::Priority;
 use crate::Result;
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 
 /// The boot driver's initial publication storage. `pass` accepts caller-sized
 /// slices; this initial profile is not an Image's dispatch capacity.
@@ -26,6 +27,7 @@ pub fn pass(
     events: &mut [Option<Event>],
     runlists: &crate::gpu::runlist::Runlists,
     schedule: &crate::engine::policy::schedule::Table,
+    owner: &mut OwnerPolicy,
     cursor: &mut u64,
     now: u64,
 ) -> core::result::Result<Pass, (crate::Error, Pass)> {
@@ -33,7 +35,7 @@ pub fn pass(
     let result = (|| {
         // Service compute and admission/restore receipts before choosing the
         // next post. Compute-channel occupancy remains a separate observation.
-        for Candidate { id, instance, in_flight, step_ns, deadlines, .. } in candidates.iter_mut() {
+        for Candidate { id, instance, in_flight, step_ns, observed, deadlines, .. } in candidates.iter_mut() {
             // What the Instance's own work allocates is its own (the ledger).
             unsafe { crate::platform::objects::with_memory(|memory| memory.act_for(*id)) };
             if instance.needs_poll() {
@@ -46,10 +48,10 @@ pub fn pass(
             }
             instance.report_step_stall(*id, now);
             *in_flight = u32::from(instance.step_in_flight());
-            *step_ns = instance.step_ns();
+            (*step_ns, *observed) = (instance.step_ns(), instance.observed());
             *deadlines = instance.deadlines(now);
         }
-        pass.schedule = schedule.choose(candidates, runlists, now);
+        pass.schedule = schedule.choose(owner, candidates, runlists, now);
         pass.posted = post_ranked(
             candidates,
             cursor,
@@ -168,7 +170,9 @@ pub struct Candidate<I = ()> {
     /// Steps this Instance has posted that have not yet fenced.
     pub in_flight: u32,
     pub dispatch: bool,
+    /// Its last emitting Step's measured time, and how many it measured.
     pub step_ns: u64,
+    pub observed: u64,
     /// Earliest token deadline and earliest one still on time.
     pub deadlines: (Option<u64>, Option<u64>),
 }
@@ -320,6 +324,8 @@ pub struct Live {
     pub runlists: crate::gpu::runlist::Runlists,
     /// Class binding and initial hardware-preemption policy, separate from live runlist facts.
     pub schedule_table: crate::engine::policy::schedule::Table,
+    /// The owner's object for decisions that span Instances.
+    owner: Box<OwnerPolicy>,
     candidates: Vec<Candidate<&'static mut Instance<'static>>>,
     post_cursor: u64,
     schedule: Option<crate::gpu::runlist::Runlists>,
@@ -333,6 +339,7 @@ impl Live {
             events: vec![None; EVENTS],
             runlists: crate::gpu::runlist::Runlists::empty(),
             schedule_table: crate::engine::policy::schedule::Table::configured(),
+            owner: Box::new(OwnerPolicy::new(crate::engine::policy::loaded::DEFAULT).expect("the default owner object loads")),
             activation,
             candidates: Vec::new(),
             post_cursor: 0,
@@ -358,6 +365,20 @@ impl Live {
     }
 }
 
+/// An owner object the control port loaded (`server::http::Route::OwnerObject`),
+/// until the next pass installs it.
+static INSTALLED: core::sync::atomic::AtomicPtr<OwnerPolicy> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Make `object` the owner's object from the next pass on, in place of the
+/// one it runs; a later install before that pass replaces this one. No Flight
+/// holds an owner table, so no Step in flight refuses it.
+pub fn install(object: OwnerPolicy) {
+    let previous = INSTALLED.swap(Box::into_raw(Box::new(object)), core::sync::atomic::Ordering::AcqRel);
+    if !previous.is_null() {
+        drop(unsafe { Box::from_raw(previous) });
+    }
+}
+
 /// One pass over every registered Instance: post what can be posted, poll
 /// what is in flight, and publish the events it advanced.
 ///
@@ -373,6 +394,10 @@ pub unsafe fn pass_once(live: &mut Live, now: u64) -> core::result::Result<Pass,
     // Startup and later Image activation share this turn with every Ready
     // Instance. Never interpret activation progress as a model event.
     let activation = live.activation_turn(now, false);
+    let next = INSTALLED.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
+    if !next.is_null() {
+        live.owner = unsafe { Box::from_raw(next) };
+    }
     live.candidates.extend(crate::engine::owner::registry::entries().filter_map(|(info, metadata, instance)| {
         let instance = instance?;
         Some(Candidate {
@@ -383,6 +408,7 @@ pub unsafe fn pass_once(live: &mut Live, now: u64) -> core::result::Result<Pass,
             in_flight: 0,
             dispatch: false,
             step_ns: 0,
+            observed: 0,
             deadlines: (None, None),
             instance,
         })
@@ -392,6 +418,7 @@ pub unsafe fn pass_once(live: &mut Live, now: u64) -> core::result::Result<Pass,
         &mut live.events,
         &live.runlists,
         &live.schedule_table,
+        &mut live.owner,
         &mut live.post_cursor,
         now,
     );

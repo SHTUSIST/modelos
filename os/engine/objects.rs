@@ -531,10 +531,10 @@ pub struct Instance<'a> {
     pub(crate) pending_state_tokens: u64,
     /// The largest single waiting request's share of it.
     pub(crate) largest_pending_state_tokens: u64,
-    /// Its short-Step baseline, from the owner-measured post-to-fence times
-    /// of its Steps that emitted tokens (`observe`, `step_baseline`); 0 until
-    /// one has.
+    /// The owner-measured post-to-fence time of its last Step that emitted
+    /// tokens (`observe`), 0 until one has, and how many such Steps it measured.
     step_ns: u64,
+    observed: u64,
     /// The demand of a KV growth nothing reclaimable could back
     /// (`refuse_state_demand`), until the server ends a request for it.
     state_refusal: u64,
@@ -644,6 +644,7 @@ impl<'a> Instance<'a> {
         core::ptr::addr_of_mut!((*storage).pending_state_tokens).write(0);
         core::ptr::addr_of_mut!((*storage).largest_pending_state_tokens).write(0);
         core::ptr::addr_of_mut!((*storage).step_ns).write(0);
+        core::ptr::addr_of_mut!((*storage).observed).write(0);
         core::ptr::addr_of_mut!((*storage).state_refusal).write(0);
         core::ptr::addr_of_mut!((*storage).state_ceiling).write(0);
         core::ptr::addr_of_mut!((*storage).prefix_charged).write(0);
@@ -771,9 +772,13 @@ impl<'a> Instance<'a> {
                  } else { on_time })
             })
     }
-    /// Its short-Step baseline (`step_baseline`); 0 until a Step emitted.
+    /// Its last emitting Step's measured time; 0 until a Step emitted.
     pub fn step_ns(&self) -> u64 {
         self.step_ns
+    }
+    /// How many emitting Steps it measured: the owner's object paces by them.
+    pub fn observed(&self) -> u64 {
+        self.observed
     }
     /// A growth of this Instance's KV for `tokens` of demand that nothing
     /// reclaimable could back (`Retained::grow_room`): the server ends the
@@ -1000,7 +1005,7 @@ impl<'a> Instance<'a> {
                 seen.state = Some(usage);
             }
         }
-        self.step_ns = step_baseline(self.step_ns, seen.elapsed_ns);
+        (self.step_ns, self.observed) = (seen.elapsed_ns, self.observed + 1);
         let slot = crate::engine::policy::SELECT_GPU;
         if seen.busy_ns != 0 {
             self.tier.bytes_per_second[slot] = self.tier.bytes_per_second[slot].max(seen.busy_ns);
@@ -1816,23 +1821,6 @@ impl<'a> Instance<'a> {
 /// Resident placement requests posted so far, across all Instances: the
 /// clock-free order the VRAM budget wakes parked Instances in.
 static PLACEMENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-
-
-/// The Step time the owner paces an Instance by (`policy::schedule::Table::choose`):
-/// a shorter Step takes it at once, a longer one moves it an eighth of the
-/// way. A long prefill Step then does not hold the decode Steps after it
-/// back (RQ1 count-6 on e8609c447 paced by the last Step alone: 0.6B TPOT
-/// medians 8.9-19.5 ms, but first tokens at medians of 1.7-2.5 s, 25 s for
-/// one, against 0.15 s in the fixed twin), and contention that lengthens a
-/// few Steps moves it little.
-pub(crate) fn step_baseline(held: u64, seen: u64) -> u64 {
-    if held == 0 || seen <= held {
-        seen
-    } else {
-        held + (seen - held) / 8
-    }
-}
 
 #[cfg(test)]
 #[path = "objects_tests/tests.rs"]

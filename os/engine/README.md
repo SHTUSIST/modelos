@@ -81,6 +81,9 @@ before their backing is reclaimed, and explicit VRAM shares stay set.
 An accepted Request ages after one measured Step of
 lateness. The oldest aged Instance stops yielding to shorter Steps and receives
 the high runlist; conflicting shared/captured channels drain before posting it.
+These pacing and runlist choices are the owner's object's (`HOOK_SCHEDULE`,
+`policy-default`'s `schedule`); `POST /modelos/control/owner-object` installs
+another at the next pass. The engine keeps one Step per shared channel itself.
 The earliest token deadline selects the batch phase before phase fairness;
 equal deadlines retain rotation, and explicitly selected round-robin keeps phase fairness.
 Overdue prompt work takes a prompt-only turn so decode cannot spend its physical

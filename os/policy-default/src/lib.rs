@@ -15,6 +15,8 @@
 //!
 //! - Join: publish the dictionary split before each Step; workers only read it.
 //! - plan: order ready rows for each Step.
+//! - schedule: the owner's cross-Instance Step pacing and High runlist
+//!   (`schedule`), served from the owner's own mapping of this object.
 //!
 //! What it learns lives in this object's own `.bss`. The loader maps one copy
 //! per Instance and maps it again when a new model binds, so every Instance
@@ -28,11 +30,12 @@ pub mod adapt;
 pub mod draft;
 pub mod join;
 pub mod pcie;
+pub mod schedule;
 
 use core::cell::UnsafeCell;
 use modelos_policy_abi::{
     Context, Counters, Drafts, Join, Placement, Plan, Swaps, Tier, HOOK_DRAFT, HOOK_PLACEMENT, HOOK_PLAN, HOOK_ROUTE,
-    HOOK_TIER, HOOK_JOIN, JOIN_BITS, OK, SWAPS,
+    HOOK_SCHEDULE, HOOK_TIER, HOOK_JOIN, JOIN_BITS, OK, SWAPS,
 };
 
 #[cfg(not(test))]
@@ -47,7 +50,7 @@ pub static mos_policy_version: u32 = modelos_policy_abi::VERSION;
 
 /// The hooks this object serves, including admission sizing.
 #[no_mangle]
-pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOOK_ROUTE | HOOK_JOIN | HOOK_PLAN;
+pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOOK_ROUTE | HOOK_JOIN | HOOK_PLAN | HOOK_SCHEDULE;
 
 /// What the object keeps between rounds: `PcieAuto` and the windows it has
 /// read, the decode windows the adaptive tier has counted, and the draft
@@ -138,6 +141,11 @@ pub extern "C" fn mos_policy(context: *mut Context) -> i32 {
     if context.hooks & HOOK_ROUTE != 0 {
         if let Some(tier) = unsafe { context.tier.as_mut() } {
             route(tier);
+        }
+    }
+    if context.hooks & HOOK_SCHEDULE != 0 {
+        if let Some(table) = unsafe { context.schedule.as_mut() } {
+            schedule::choose(table);
         }
     }
     OK

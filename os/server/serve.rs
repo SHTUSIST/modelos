@@ -819,6 +819,17 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
                 Err(error) => write!(json, "{{\"accepted\":false,\"error\":{}}}", error as u32),
             }
         }
+        Route::OwnerObject => {
+            let body = &connection.input[connection.length..connection.length + connection.body];
+            match engine::policy::loaded::OwnerPolicy::new(body) {
+                Ok(object) => {
+                    let bytes = object.bytes();
+                    engine::owner_loop::install(object);
+                    write!(json, "{{\"accepted\":true,\"bytes\":{bytes},\"version\":{},\"error\":0}}", engine::policy::abi::VERSION)
+                }
+                Err(error) => write!(json, "{{\"accepted\":false,\"error\":{}}}", error as u32),
+            }
+        }
         Route::Class { instance, .. } | Route::VramShare { instance, .. } => {
             let applies = if matches!(route, Route::Class { .. }) { "new-channel" } else { "placement" };
             let result: Result<_> = (|| unsafe {

@@ -102,7 +102,8 @@ fn policy_class_and_control_routes_parse_their_operands() {
     }
     routes(&[("POST /modelos/control/policy/3/deadline HTTP/1.1", Route::Policy { instance: 3, policy: Policy::Deadline }),
         ("POST /modelos/control/policy/3/round-robin HTTP/1.1", Route::Policy { instance: 3, policy: Policy::RoundRobin }),
-        ("POST /modelos/control/policy-object/5 HTTP/1.1", Route::PolicyObject { instance: 5 })]);
+        ("POST /modelos/control/policy-object/5 HTTP/1.1", Route::PolicyObject { instance: 5 }),
+        ("POST /modelos/control/owner-object HTTP/1.1", Route::OwnerObject)]);
     for line in [
         b"POST /modelos/control/policy/3/fastest HTTP/1.1".as_slice(),
         b"POST /modelos/control/policy/0/deadline HTTP/1.1",

@@ -2,6 +2,7 @@
 //! Instance classes and the table consumed at binding and between Steps.
 //! A table update never relabels or revokes an already bound/accepted channel.
 use crate::engine::owner_loop::Candidate;
+use crate::engine::policy::{abi, loaded::OwnerPolicy};
 use crate::gpu::runlist::{Engine, Preemption, Priority, Runlists};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,41 +59,39 @@ impl Table {
 }
 
 impl Table {
-    /// Deadline aging gives the oldest overdue work a turn after one measured
-    /// Step of lateness. Its conflicting channels drain before new work posts.
-    pub fn choose<I>(self, candidates: &mut [Candidate<I>], held: &Runlists, now: u64) -> Option<Runlists> {
-        let aged = candidates.iter().filter(|c| {
-            matches!(c.state, crate::InstanceState::Ready | crate::InstanceState::Quiescing)
-                && c.deadlines.0.is_some_and(|due| due < now && now - due >= c.step_ns)
-        }).min_by_key(|c| (c.deadlines.0, c.id)).map(|c| (c.id, c.channel));
+    /// The owner's object decides which contenders post now and whose Compute
+    /// runlist runs High (`policy::loaded::OwnerPolicy`, `HOOK_SCHEDULE`).
+    /// Another Step in flight on a shared channel holds a contender back
+    /// whatever it decides; a refusal holds back no other one and moves no
+    /// runlist.
+    pub fn choose<I>(self, owner: &mut OwnerPolicy, candidates: &mut [Candidate<I>], held: &Runlists, now: u64) -> Option<Runlists> {
+        let list = |channel: i32| held.get(channel as usize);
+        let decided = owner.schedule(candidates.iter().map(|c| abi::Contender {
+            id: c.id,
+            class: u32::from(c.class == Class::Batch),
+            ready: u32::from(matches!(c.state, crate::InstanceState::Ready | crate::InstanceState::Quiescing)),
+            channel: c.channel,
+            in_flight: c.in_flight,
+            compute: u32::from(list(c.channel).is_some_and(|l| l.engine == Engine::Compute)),
+            step_ns: c.step_ns,
+            observed: c.observed,
+            due_first: c.deadlines.0.unwrap_or(0),
+            due_next: c.deadlines.1.unwrap_or(0),
+            preempts: (0..Runlists::MAX).filter(|&at| self.priority && self.preemption
+                && list(c.channel).zip(held.get(at)).is_some_and(|(mine, other)| mine.preempts(&other)))
+                .fold(0, |bits, at| bits | 1 << at),
+            ..Default::default()
+        }), now);
         for at in 0..candidates.len() {
             let mine = &candidates[at];
-            let held_back = candidates.iter().any(|other| {
+            let busy = candidates.iter().any(|other| {
                 other.id != mine.id && other.in_flight > 0
                     && (mine.channel < 0 || other.channel < 0 || mine.channel == other.channel)
-            }) || aged.is_some_and(|(id, channel)| id != mine.id
-                && (channel < 0 || mine.channel < 0 || channel == mine.channel))
-                || (aged.is_none_or(|(id, _)| id != mine.id) && candidates.iter().any(|other| {
-                    other.step_ns != 0 && other.step_ns < mine.step_ns
-                        && !(self.priority && self.preemption
-                            && held.get(other.channel as usize).zip(held.get(mine.channel as usize))
-                                .is_some_and(|(short, long)| short.preempts(&long)))
-                        && (other.deadlines.1.is_some_and(|due| due < now.saturating_add(mine.step_ns))
-                            || (mine.deadlines.1.is_none() && other.deadlines.1.is_some()))
-                }));
-            candidates[at].dispatch = !held_back;
+            });
+            candidates[at].dispatch = !busy && decided.is_none_or(|(view, _)| view[at].dispatch != 0);
         }
-        let high = candidates
-            .iter()
-            .filter(|c| {
-                self.priority
-                    && (c.class == Class::Latency || aged.is_some_and(|(id, _)| id == c.id))
-                    && (c.deadlines.0.is_some() || c.in_flight != 0)
-                    && held.get(c.channel as usize).is_some_and(|l| l.engine == Engine::Compute)
-            })
-            .min_by_key(|c| (aged.is_none_or(|(id, _)| id != c.id), c.deadlines.1.is_none(), c.deadlines.1.or(c.deadlines.0).unwrap_or(u64::MAX), c.id));
-        high.and_then(|high| {
-            let at = high.channel as usize;
+        decided.and_then(|(_, high)| high).filter(|_| self.priority).and_then(|high| {
+            let at = candidates[high].channel as usize;
             let compute = |i| held.get(i).is_some_and(|l| l.engine == Engine::Compute);
             if !(0..Runlists::MAX).any(|i| i != at && compute(i)) {
                 return None;
@@ -114,9 +113,10 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::policy::loaded::tests::owner;
     use crate::gpu::channel::Engine as Channel;
     fn contender(id: u64, class: Class, channel: i32, deadline: Option<u64>) -> Candidate {
-        Candidate { id, class, channel, deadlines: (deadline, deadline), in_flight: 1, ..Candidate::default() }
+        Candidate { id, class, channel, deadlines: (deadline, deadline), in_flight: 1, observed: 1, ..Candidate::default() }
     }
     #[test]
     fn the_active_latency_instance_due_first_holds_the_high_runlist() {
@@ -126,37 +126,37 @@ mod tests {
         let due = contender(3, Class::Latency, 2, Some(90));
         let later = contender(4, Class::Latency, 3, Some(120));
         let high = |all: &mut [Candidate]| {
-            let lists = Table::DEFAULT.choose(all, &held, 0).unwrap_or(held);
+            let lists = Table::DEFAULT.choose(&mut owner(), all, &held, 0).unwrap_or(held);
             (0..Runlists::MAX).find(|&at| lists.get(at).unwrap().priority == Priority::High)
         };
-        assert_eq!(Table::DEFAULT.choose(&mut [batch], &held, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [batch], &held, 0), None);
         assert_eq!(high(&mut [batch, chat]), Some(1));
         assert_eq!(high(&mut [batch, chat, later, due]), Some(2));
         assert_eq!(high(&mut [Candidate { deadlines: (Some(1), None), ..due }, later]), Some(3));
         let twin = Candidate { id: 9, channel: 3, ..due };
         assert_eq!(high(&mut [twin, due]), Some(2));
-        assert_eq!(Table::DEFAULT.choose(&mut [Candidate { in_flight: 0, ..chat }], &held, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [Candidate { in_flight: 0, ..chat }], &held, 0), None);
         let off = Table { priority: false, ..Table::DEFAULT };
-        assert_eq!(off.choose(&mut [chat, due], &held, 0), None);
+        assert_eq!(off.choose(&mut owner(), &mut [chat, due], &held, 0), None);
         let wfi = Table { preemption: false, ..Table::DEFAULT };
-        let fenced = wfi.choose(&mut [batch, chat], &held, 0).unwrap();
+        let fenced = wfi.choose(&mut owner(), &mut [batch, chat], &held, 0).unwrap();
         for at in 0..2 { assert_eq!(fenced.get(at).unwrap().preemption, Preemption::Fence); }
     }
     #[test]
     fn the_holders_compute_list_becomes_high_and_the_other_low() {
         let held = Runlists::of([Channel::Compute, Channel::Compute, Channel::Copy, Channel::Copy].into_iter());
         let contender = contender(7, Class::Latency, 0, None);
-        let moved = Table::DEFAULT.choose(&mut [contender], &held, 0).unwrap();
+        let moved = Table::DEFAULT.choose(&mut owner(), &mut [contender], &held, 0).unwrap();
         assert_eq!(moved.get(0).unwrap().priority, Priority::High);
         assert_eq!(moved.get(1).unwrap().priority, Priority::Low);
         for at in 2..4 { assert_eq!(moved.get(at), held.get(at)); }
-        assert_eq!(Table::DEFAULT.choose(&mut [contender], &moved, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [contender], &moved, 0), None);
         let fenced = moved.with_preemption(|_| Some(Preemption::Fence));
-        assert_eq!(Table::DEFAULT.choose(&mut [contender], &fenced, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [contender], &fenced, 0), None);
         let copy = Candidate { channel: 2, ..contender };
-        assert_eq!(Table::DEFAULT.choose(&mut [copy], &held, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [copy], &held, 0), None);
         let lone = Runlists::of([Channel::Compute, Channel::Copy].into_iter());
-        assert_eq!(Table::DEFAULT.choose(&mut [contender], &lone, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [contender], &lone, 0), None);
     }
     #[test]
     fn explicit_classes_and_priority_ablation_produce_the_binding_table() {
@@ -177,11 +177,11 @@ mod tests {
             ..contender(2, Class::Batch, 1, None) };
         let dispatch = |table: Table, pair: [Candidate; 2], held: &Runlists| {
             let mut rows: [Candidate; 98] = core::array::from_fn(|i| Candidate { id: i as u64 + 1, in_flight: 0, ..pair[i % 2] });
-            table.choose(&mut rows, held, now); [rows[96].dispatch, rows[97].dispatch]
+            table.choose(&mut owner(), &mut rows, held, now); [rows[96].dispatch, rows[97].dispatch]
         };
         let pick = |short, long| dispatch(Table::DEFAULT, [short, long], &held);
         assert_eq!(pick(short, long), [true, false]);
-        let choice = Table::DEFAULT.choose(&mut [short, long], &held, now);
+        let choice = Table::DEFAULT.choose(&mut owner(), &mut [short, long], &held, now);
         assert_eq!(choice.unwrap().get(0).unwrap().priority, Priority::High);
         let later = Candidate { deadlines: (Some(now + 600), Some(now + 600)), ..short };
         assert_eq!(pick(later, long), [true, true]);
@@ -196,14 +196,14 @@ mod tests {
         for other in [late, long] { assert_eq!(pick(Candidate { deadlines: (None, None), ..short }, other), [true, true]); }
         let overdue = Candidate { state: crate::InstanceState::Ready, deadlines: (Some(now - 501), None), in_flight: 0, ..long };
         let mut rows = [short, overdue];
-        assert_eq!(Table::DEFAULT.choose(&mut rows, &held, now).unwrap_or(held).get(1).unwrap().priority, Priority::High);
+        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut rows, &held, now).unwrap_or(held).get(1).unwrap().priority, Priority::High);
         assert_eq!([rows[0].dispatch, rows[1].dispatch], [true, true], "aged work no longer yields to shorter work");
         for channel in [-1, short.channel] {
             let mut rows = [short, Candidate { channel, ..overdue }];
-            Table::DEFAULT.choose(&mut rows, &held, now);
+            Table::DEFAULT.choose(&mut owner(), &mut rows, &held, now);
             assert_eq!([rows[0].dispatch, rows[1].dispatch], [false, false]);
             rows[0].in_flight = 0;
-            Table::DEFAULT.choose(&mut rows, &held, now);
+            Table::DEFAULT.choose(&mut owner(), &mut rows, &held, now);
             assert_eq!([rows[0].dispatch, rows[1].dispatch], [false, true], "drain, then post the older Step");
         }
         let off = Table { priority: false, ..Table::DEFAULT };
