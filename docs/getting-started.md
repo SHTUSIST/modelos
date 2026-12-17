@@ -36,14 +36,14 @@ The current prepared integration uses the host roots named in [`paths.toml`](../
   pinned separately.
 - The same input manifest pins the native acceptance bundle at
   `ASSETS_DIR/native-kernels-r1`; the open CUDA fixture is in
-  `serve/gpu-native/tests/`. The build links the native loader and generates
+  `tests/fixtures/native/`. The build links the native loader and generates
   fixture data for this same image. Native checks run before HTTP when a GPU
   exists; failure retains mappings/channel ownership and stops that guest.
   A `native_gpu` receipt flag describes linked capability, not a passing test.
   No captured GPU bytes or per-run evidence are committed.
 - Tokenizer `MODELS_DIR/qwen3-0.6b/hf/tokenizer.json`, independent
   text/ID oracle `text-reference.json` from the evaluation image inputs, and the pinned
-  Rust/WABT/native compiler inputs. The build compiles `serve/cpu-text` from
+  Rust/WABT/native compiler inputs. The build compiles `os/server/text` from
   current sources and records source, tool and object paths; it does not copy a
   frozen AOT object from another lane.
 
