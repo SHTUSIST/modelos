@@ -493,6 +493,10 @@ pub struct Instance<'a> {
     /// runs on a token path.
     pub(crate) loaded: alloc::boxed::Box<crate::engine::policy::loaded::Policy>,
     pub(crate) policy_inputs: crate::engine::policy::loaded::Inputs,
+    /// An object attached while a Step was in flight, and the owner time it
+    /// was attached: `submit_step` installs it after that Step's fence and
+    /// before its successor is sealed.
+    pending_policy: Option<(alloc::boxed::Box<crate::engine::policy::loaded::Policy>, u64)>,
     requests: &'a mut [Option<Request>],
     cursor: usize,
     last_phase: Option<Phase>,
@@ -616,6 +620,7 @@ impl<'a> Instance<'a> {
         core::ptr::addr_of_mut!((*storage).tier).write(crate::engine::policy::abi::Tier::default());
         core::ptr::addr_of_mut!((*storage).loaded).write(loaded);
         core::ptr::addr_of_mut!((*storage).policy_inputs).write(Default::default());
+        core::ptr::addr_of_mut!((*storage).pending_policy).write(None);
         core::ptr::addr_of_mut!((*storage).requests).write(workspace.requests);
         core::ptr::addr_of_mut!((*storage).cursor).write(0);
         core::ptr::addr_of_mut!((*storage).last_phase).write(None);
@@ -838,22 +843,37 @@ impl<'a> Instance<'a> {
     /// placement, adaptive-tier and draft tables; the table the Instance
     /// runs now stays until the object writes its first.
     ///
-    /// A Flight holds the model's own tables across its Steps, so an
-    /// attachment is refused while one is in flight and nothing changes.
+    /// A Flight holds the model's own tables across its Steps, so an object
+    /// attached while one is in flight waits for the next `submit_step`,
+    /// after that Step's fence; a later attachment replaces one still
+    /// waiting. Returns whether the object runs from now.
     pub fn attach_policy(
         &mut self,
         object: alloc::boxed::Box<crate::engine::policy::loaded::Policy>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        self.pending_policy = Some((object, crate::platform::envelope::now_ns()));
         if self.step_in_flight() {
-            return Err(Error::State);
+            return Ok(false);
         }
+        self.install_policy();
+        Ok(true)
+    }
+    /// Install the attached object between Steps, dropping the successor the
+    /// previous object prepared. The first round runs now, on the numbers the
+    /// mechanism measured so far, so the table this Instance runs changes at
+    /// the installation and not at some later Step.
+    fn install_policy(&mut self) {
+        let Some((object, attached)) = self.pending_policy.take() else {
+            return;
+        };
         self.engine.planned_slot = None;
         self.loaded = object;
-        // The first round runs now, on the numbers the mechanism measured so
-        // far, so the table this Instance runs changes at the attachment and
-        // not at some later Step.
         self.policy_round();
-        Ok(())
+        let waited = crate::platform::envelope::now_ns().saturating_sub(attached);
+        crate::log::note(
+            b"ROLE_POLICY_INSTALLED instance=",
+            &[(b"", self.instance), (b" step=", self.engine.serial), (b" waited_ns=", waited)],
+        );
     }
     /// The placement table this Instance's mechanism reads now.
     pub fn policy_table(&self) -> crate::engine::policy::abi::Placement {
@@ -1399,6 +1419,7 @@ impl<'a> Instance<'a> {
     pub fn submit_step(&mut self, now: u64) -> Result<bool> {
         if self.kv_placement { return Ok(false) }
         if self.step_in_flight() { return Err(Error::State); }
+        self.install_policy();
         if self.engine.training_active() {
             return self.engine.submit_batch(&[], &mut self.loaded, &self.policy_inputs)
                 .map(|_| true).map_err(|error| self.reset(b"ROLE_TRAINING_RESET image=", error));

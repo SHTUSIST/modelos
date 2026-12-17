@@ -196,9 +196,9 @@ mod loading_tests;
 /// Instance (`server::http::Route::PolicyObject`), between Steps.
 ///
 /// The object is what the control port's body carried: built against
-/// `policy::abi`, exporting `mos_policy_version` and `mos_policy`. The
-/// Instance refuses while a Flight holds its tables, and a refusal retains
-/// nothing.
+/// `policy::abi`, exporting `mos_policy_version` and `mos_policy`. While a
+/// Flight holds the Instance's tables the object waits for that Step's fence
+/// (the last element is false); a refusal retains nothing.
 ///
 /// # Safety
 /// The owner core runs this between two engine passes, so the registry entry
@@ -206,11 +206,11 @@ mod loading_tests;
 pub unsafe fn attach_policy(
     instance: u64,
     bytes: &[u8],
-) -> crate::Result<(u64, u32, crate::engine::policy::abi::Placement)> {
+) -> crate::Result<(u64, u32, crate::engine::policy::abi::Placement, bool)> {
     let object = alloc::boxed::Box::new(crate::engine::policy::loaded::Policy::new(bytes)?);
     let size = object.bytes() as u64;
     let version = object.version();
     let live = registry::get(instance)?;
-    live.attach_policy(object)?;
-    Ok((size, version, live.policy_table()))
+    let installed = live.attach_policy(object)?;
+    Ok((size, version, live.policy_table(), installed))
 }

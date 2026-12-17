@@ -623,7 +623,7 @@ fn a_posted_policy_object_attaches_to_the_instance_it_names() {
         reply(&mut connections, &mut out).unwrap();
     }
     let text = std::string::String::from_utf8_lossy(&p.received(client)).into_owned();
-    assert!(text.contains("\"accepted\":true"), "{text}");
+    assert!(text.contains("\"accepted\":true,\"installed\":true"), "{text}");
     // The object's table, at the attachment.
     let after = unsafe { registry::get(id).unwrap().policy_table() };
     assert!(after.lru != 0);

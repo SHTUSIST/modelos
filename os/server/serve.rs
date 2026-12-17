@@ -794,8 +794,8 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
         Route::PolicyObject { instance } => {
             let body = &connection.input[connection.length..connection.length + connection.body];
             match unsafe { engine::attach_policy(instance, body) } {
-                Ok((bytes, version, placement)) => write!(json, "{{\"accepted\":true,\"instance\":{},\"bytes\":{},\"version\":{},\"placement\":{{\"lru\":{},\"pcie_num\":{}}},\"error\":0}}",
-                    instance, bytes, version, placement.lru != 0, placement.pcie_num),
+                Ok((bytes, version, placement, installed)) => write!(json, "{{\"accepted\":true,\"installed\":{},\"instance\":{},\"bytes\":{},\"version\":{},\"placement\":{{\"lru\":{},\"pcie_num\":{}}},\"error\":0}}",
+                    installed, instance, bytes, version, placement.lru != 0, placement.pcie_num),
                 Err(error) => write!(json, "{{\"accepted\":false,\"error\":{}}}", error as u32),
             }
         }

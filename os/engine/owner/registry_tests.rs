@@ -415,7 +415,7 @@ fn the_control_port_attaches_a_loaded_object_to_the_instance_it_names() {
         assert!(attached.0 >= crate::engine::policy::loaded::tests::sample().len() as u64);
         // The sample's table, on the Instance the route named, at the
         // attachment and not at a later Step.
-        assert_eq!(attached.2.lru, 1);
+        assert_eq!((attached.2.lru, attached.3), (1, true), "an idle Instance installs at once");
         assert_eq!(attached.2.pcie_num, 3);
         let instance = get(id).unwrap();
         assert_eq!(instance.policy_table(), attached.2);
