@@ -4,7 +4,7 @@
 //! by the owner. This is not linked into the Role or a benchmark policy.
 // Release policy objects abort; host unwinding builds use std's panic runtime.
 #![cfg_attr(panic = "abort", no_std)]
-use modelos_policy_abi::{Context, INVALID, OK, UNSUPPORTED, VERSION};
+use modelos_policy_abi::{Context, HOOK_PLACEMENT, INVALID, OK, UNSUPPORTED, VERSION};
 
 #[cfg(panic = "abort")]
 #[panic_handler]
@@ -14,6 +14,9 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 #[no_mangle]
 pub static mos_policy_version: u32 = VERSION;
+
+#[no_mangle]
+pub static mos_policy_hooks: u32 = HOOK_PLACEMENT;
 
 #[no_mangle]
 pub extern "C" fn mos_policy(context: *mut Context) -> i32 {
