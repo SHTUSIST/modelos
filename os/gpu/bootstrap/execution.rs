@@ -694,6 +694,10 @@ impl<'a, H: Hardware> Booted<'a, H> {
 #[cfg(test)]
 #[path = "execution_schedule_tests.rs"]
 mod schedule_tests;
+/// What a replacement image needs to resume this bootstrap's queue and channels.
+#[path = "resume.rs"]
+mod resume;
+pub use resume::{Cursor, GpuResume};
 impl<'a> Booted<'a, super::ports::Mapped<'a>> {
     /// Keep the same BAR/GSP/RAM ownership and single invalidation sequence.
     /// Repeated/uncertain/busy handoff refuses without granting another owner.

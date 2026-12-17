@@ -8,6 +8,7 @@ use crate::{
     disk::BlockQueue,
     gpu::{
         self,
+        bootstrap::execution::Cursor,
         channel::{Channel, Engine, Pending},
     },
 };
@@ -97,7 +98,7 @@ impl<'a> Channels<'a> {
             let pending = (lease, core::slice::from_raw_parts_mut(cpu, entries));
             let doorbell = restore.claim.unwrap().doorbell(context.doorbell())?;
             let mut channel = context
-                .inherit(restore.initialized.ram(), doorbell, pending)
+                .inherit(restore.initialized.ram(), doorbell, pending, Cursor::FRESH)
                 .map_err(|(error, _, _)| error)?;
             ptr::addr_of_mut!((*record).share).write(crate::gpu::channel::Share {
                 outstanding: 0,

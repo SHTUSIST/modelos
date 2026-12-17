@@ -3,7 +3,7 @@
 //! CPU aliases/MMU/bootstrap/device DMA/release are explicitly simulated.
 use modelos_core::{
     gpu::{
-        bootstrap::{execution::Program, ports::Bar, Context, Ram},
+        bootstrap::{execution::{Cursor, Program}, ports::Bar, Context, Ram},
         channel::{Aliases, Channel, Engine, Pending},
         execution::{GpuDevice, Submission},
     },
@@ -142,13 +142,13 @@ fn same_memory_pins_reach_existing_channel_and_device_with_original_ce_packet() 
             .cast_mut()
     };
     unsafe { std::ptr::write_volatile(userd.add(35), 1) };
-    let (error_code, doorbell, table) = unsafe { context.inherit(&ram, doorbell, table) }
+    let (error_code, doorbell, table) = unsafe { context.inherit(&ram, doorbell, table, Cursor::FRESH) }
         .err()
         .unwrap();
     assert_eq!(error_code, modelos_core::gpu::Error::Busy);
     assert_eq!(table.1[0].ticket, Ticket { step: 55, op: 0 });
     unsafe { std::ptr::write_volatile(userd.add(35), 0) };
-    let channel = unsafe { context.inherit(&ram, doorbell, table) }
+    let channel = unsafe { context.inherit(&ram, doorbell, table, Cursor::FRESH) }
         .ok()
         .unwrap();
     assert_eq!(channel.depth(), 1023);

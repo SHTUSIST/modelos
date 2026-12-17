@@ -147,6 +147,9 @@ pub struct Mapped<'a> {
     clock: &'a mut dyn Clock,
     pci: &'a mut dyn Pci,
     queue: Option<Queue<'a, Shared<'a>>>,
+    /// Host GSP (tx, rx) the queue binds at: (0, 0) on the ring the tape
+    /// initialized, or a predecessor's recorded cursors (`resume_at`).
+    at: (u32, u32),
     pub(super) mmu_taken: bool,
 }
 impl<'a> Mapped<'a> {
@@ -171,8 +174,18 @@ impl<'a> Mapped<'a> {
             clock,
             pci,
             queue: None,
+            at: (0, 0),
             mmu_taken: false,
         }
+    }
+    /// Bind the GSP queue at a predecessor's host cursors instead of (0, 0),
+    /// so a resumed `Booted` continues the ring where it stopped.
+    /// # Safety
+    /// `tx` and `rx` are the cursors that predecessor last published on
+    /// this same ring, and nothing has posted or received on it since.
+    pub unsafe fn resume_at(mut self, tx: u32, rx: u32) -> Self {
+        self.at = (tx, rx);
+        self
     }
     fn ram(&self, a: u64, n: u64) -> Result<&Ram<'a>> {
         self.ram
@@ -196,9 +209,11 @@ impl<'a> Mapped<'a> {
             let offset = (address - ram.physical().address) as usize;
             // The original tape has initialized the complete ring and published
             // its base before the first actual TX/RX. Check the actual live host
-            // cursors are still zero; a used ring is never silently reset.
+            // cursors are still the ones bound here (zero after the tape, or a
+            // predecessor's); a used ring is never silently reset.
+            let (tx, rx) = self.at;
             let queue =
-                unsafe { Queue::after_ring_init(Ram { ..*ram }, Shared(self.bar), offset, 0, 0) }
+                unsafe { Queue::after_ring_init(Ram { ..*ram }, Shared(self.bar), offset, tx, rx) }
                     .map_err(|(e, _, _)| e)?;
             self.queue = Some(queue);
         }
