@@ -18,7 +18,7 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Trace {
     pending: Option<Pending>,
-    modes: [Option<(u32, Preemption)>; Runlists::MAX],
+    pub(super) modes: [Option<(u32, Preemption)>; Runlists::MAX],
 }
 impl Trace {
     /// Call only after this exact request was accepted by the original ring.

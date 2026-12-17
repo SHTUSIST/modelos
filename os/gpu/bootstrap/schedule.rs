@@ -24,10 +24,10 @@ struct Pending {
 /// context metadata alone cannot publish one of these allocation facts.
 #[derive(Clone, Copy, Default)]
 pub struct Handles {
-    client: Option<u32>,
-    subdevice: Option<u32>,
-    groups: [Option<u32>; Runlists::MAX],
-    channels: [Option<(u32, u32)>; Runlists::MAX],
+    pub(super) client: Option<u32>,
+    pub(super) subdevice: Option<u32>,
+    pub(super) groups: [Option<u32>; Runlists::MAX],
+    pub(super) channels: [Option<(u32, u32)>; Runlists::MAX],
 }
 impl Handles {
     pub fn client(&self) -> Option<u32> {
@@ -46,7 +46,7 @@ impl Handles {
 }
 #[derive(Default)]
 pub(super) struct Trace {
-    handles: Handles,
+    pub(super) handles: Handles,
     pending: Option<Pending>,
 }
 impl Trace {

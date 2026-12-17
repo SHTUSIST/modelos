@@ -15,9 +15,9 @@ const SMS_PER_TPC: usize = 0x20;
 /// bootstrap owner retains it with the same device and inherited Channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Compute {
-    tpcs: u32,
-    sms_per_tpc: u32,
-    units: u32,
+    pub(super) tpcs: u32,
+    pub(super) sms_per_tpc: u32,
+    pub(super) units: u32,
 }
 impl Compute {
     /// Enabled shader-pipe sub-count reported by the device.

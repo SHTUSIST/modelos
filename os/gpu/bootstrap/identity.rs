@@ -10,11 +10,11 @@ use crate::memory::{Error, Location, Result, Tier};
 /// g_mem_desc_nvoc.h; it is not the hardware aperture encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocation {
-    channel: u32,
-    flags: u32,
-    instance: u64,
-    bytes: u64,
-    address_space: u32,
+    pub(super) channel: u32,
+    pub(super) flags: u32,
+    pub(super) instance: u64,
+    pub(super) bytes: u64,
+    pub(super) address_space: u32,
 }
 impl Allocation {
     pub fn channel(self) -> u32 {
@@ -89,7 +89,7 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Trace {
     pending: Option<Pending>,
-    channels: [Option<Allocation>; Runlists::MAX],
+    pub(super) channels: [Option<Allocation>; Runlists::MAX],
 }
 impl Trace {
     /// Actual accepted request only. Typed declared parameters may extend

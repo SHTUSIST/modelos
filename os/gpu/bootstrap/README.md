@@ -30,6 +30,17 @@ only PDBs matching the private root acquire TEX/GCC replay bits, with actual
 write/flush/readback before fault attribution. This includes both priority
 channels and matching subcontexts; it preserves the existing root and format.
 
+`Booted::record` copies what a completed bootstrap established into the
+fixed-width `GpuResume`: the GSP ring and its host cursors, the next RM
+sequence, RM handles, acknowledged allocations, preemption modes, compute
+geometry and one `Cursor` per context. `Booted::resume` rebuilds `Booted`
+from it without executing the tape. `Mapped::resume_at` binds the queue at
+the recorded cursors, and the first `post_schedule` posts the whole control
+set again at the recorded sequence. `Context::inherit` takes `Cursor::FRESH`
+after bootstrap; a resumed context continues at its recorded put once the
+release word of the Op before it holds its value. Whether GSP-RM accepts
+controls from a resumed owner is measured only on the GPU.
+
 Depends on the original Memory Object pins and coherent RAM aliases, actual
 PCI/BAR claims, wall-clock and exact-width PCI ports, the sole GSP Queue, the
 shared MMU PRAMIN aperture mechanism and Engine Step. Private VAS scope comes
