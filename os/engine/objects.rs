@@ -494,8 +494,8 @@ pub struct Instance<'a> {
     pub(crate) loaded: alloc::boxed::Box<crate::engine::policy::loaded::Policy>,
     pub(crate) policy_inputs: crate::engine::policy::loaded::Inputs,
     /// An object attached while a Step was in flight, and the owner time it
-    /// was attached: `submit_step` installs it after that Step's fence and
-    /// before its successor is sealed.
+    /// was attached: `poll_step` installs it when that Step retires, and
+    /// `submit_step` installs one still waiting before it seals a Step.
     pending_policy: Option<(alloc::boxed::Box<crate::engine::policy::loaded::Policy>, u64)>,
     requests: &'a mut [Option<Request>],
     cursor: usize,
@@ -844,8 +844,8 @@ impl<'a> Instance<'a> {
     /// runs now stays until the object writes its first.
     ///
     /// A Flight holds the model's own tables across its Steps, so an object
-    /// attached while one is in flight waits for the next `submit_step`,
-    /// after that Step's fence; a later attachment replaces one still
+    /// attached while one is in flight waits for that Step's fence, where
+    /// `poll_step` installs it; a later attachment replaces one still
     /// waiting. Returns whether the object runs from now.
     pub fn attach_policy(
         &mut self,
@@ -1606,6 +1606,9 @@ impl<'a> Instance<'a> {
             self.last_phase = Some(flight.phase);
             self.cursor = (flight.first + 1) % self.requests.len();
             self.accounting.steps += n as u64;
+            // This is the fence an object attached during the Step waits for;
+            // installing here keeps it from waiting on an Instance gone idle.
+            self.install_policy();
             Ok(Some(emitted))
         })();
         result.map_err(|error| (error, emitted))

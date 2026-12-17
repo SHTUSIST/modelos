@@ -713,17 +713,16 @@ fn a_round_publishes_the_join_table_the_object_wrote() {
         }
     }
     // A model with no Join bank hands the object no table. An object attached
-    // while a Step is in flight waits for its fence, then replaces the
-    // successor the previous object prepared.
+    // during the last Step installs when poll_step retires it, with no later
+    // submit, and drops the successor the previous object prepared.
     let mut plain = instance(Policy::Deadline, 4);
-    plain.admit(admission(1, 1), &[1]).unwrap();
+    plain.admit(Admission { output: 1, ..admission(1, 1) }, &[1]).unwrap();
     assert!(plain.submit_step(0).unwrap());
     let (before, object) = (plain.policy_table(), crate::engine::policy::loaded::Policy::new(crate::engine::policy::loaded::tests::sample()).unwrap());
-    assert!(plain.attach_policy(Box::new(object)).is_ok(), "a Step in flight queues the object");
+    assert!(plain.attach_policy(Box::new(object)).is_ok_and(|now| !now), "a Step in flight queues the object");
     assert_eq!(plain.policy_table(), before, "the sealed Step keeps the table it was prepared with");
-    assert!(plain.poll_step(&mut [None; 4], 0).is_ok() && plain.pending_policy.is_some() && plain.policy_table() == before, "the object waits across the fence");
     plain.engine.planned_slot = Some((Phase::Decode, 0, host::slots().reserve().unwrap()));
-    plain.submit_step(1).unwrap();
+    assert!(plain.poll_step(&mut [None; 4], 0).is_ok_and(|events| events == Some(1)) && !plain.step_in_flight() && plain.pending_policy.is_none() && plain.engine.planned_slot.is_none(), "the object installs when the last Step retires, with no later submit");
     assert!(plain.policy_table().pcie_num == 3 && plain.engine.native.as_deref().unwrap().join_policy().is_none());
 }
 
