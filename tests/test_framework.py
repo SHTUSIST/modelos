@@ -18,6 +18,7 @@ from unittest.mock import patch
 from eval import artifacts, boundary, gates, health, job, perf, result, stock
 from tests.support.checkpoint import placement_object
 from eval.process import client_group
+from tests.test_paired import PairedCounters, PairedRecords, PairedSchedule, PairedStatistics  # eval/paired.py
 
 
 class FrameworkReview(unittest.TestCase):

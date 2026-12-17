@@ -125,6 +125,41 @@ def parked_cost(control, requests, target, samples, job, timeout, corpus):
         save(job/'parking.json',result)
 
 
+def _paired_start(control, vm, job, target, window, timeout=600):
+    """Bring the target Instance to the start of one paired window (eval/paired.py).
+
+    Drained; the window's policy object attached and named policy selected;
+    parked and woken, so the wake
+    rebinds the model and the object starts again from a fresh mapping of its
+    own bytes (bind_model_reactivation -> restart_placement); prefix lookups
+    flushed. Every reply is kept. A refusal is recorded, not raised: the
+    report leaves that window out and lists it (AGENTS.md: no gate)."""
+    from urllib.parse import quote
+    from eval.boot import attach_policy
+    deadline = time.monotonic() + timeout
+    while any(model.get('live') for model in control('GET', '/modelos/control/stats')['models']):
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Paired window did not drain: ' + window['label'])
+        time.sleep(.1)
+    stats = control('GET', '/modelos/control/stats')
+    instance = next(row['instance'] for row in stats['models'] if row['id'] == target)
+    start = dict(arm=window['arm'], block=window.get('block'), discard=bool(window.get('discard')),
+                 instance=instance, controls=[])
+    if window.get('policy_object'):
+        start['attach'] = attach_policy(vm, deadline, instance, window['policy_object'])
+    if window.get('policy'):
+        start['policy_reply'] = control('POST', '/modelos/control/policy/%d/%s' % (instance, window['policy']))
+    if 'park_activate' in window.get('reset', ()):
+        for action, state in (('park', 'retained'), ('load', 'ready')):
+            start['controls'].append([action, control('POST', '/modelos/control/%s/%s' % (action, quote(target)))])
+            model_state(control, target, state, max(0, deadline - time.monotonic()))
+    if 'flush_cache' in window.get('reset', ()):
+        start['controls'].append(['flush_cache', control('POST', '/flush_cache')])
+    start['log_offset'] = lifecycle_offset(job)
+    start['profiles'] = dict(before=control('GET', '/modelos/control/stats').get('instance_profiles', []))
+    return start
+
+
 def gap_cost(control, requests, target, spec, job, timeout):
     """Multi-turn tool-gap sessions on one Instance.
 
@@ -807,6 +842,9 @@ def scene(job, inputs, cfg):
                 return row
             closed = None
             windows = cfg['scene'].get('windows')
+            if not windows and cfg['scene'].get('paired'):
+                from eval.paired import windows as paired_windows
+                windows = paired_windows(cfg['corpus'], **cfg['scene']['paired'])
             if windows:
                 measured = dict(pass_=True, windows=[])
                 bound = dict(cfg['scene'].get('model_instances') or {})
@@ -873,14 +911,21 @@ def scene(job, inputs, cfg):
                             active = control('GET', '/modelos/control/stats')
                             journal.write(json.dumps(dict(event='end', at_ns=time.monotonic_ns(),
                                 bindings=bound, copy_specs=copy_specs, models=active['models']))+'\n')
+                    start = _paired_start(control, vm, job, target, window) if window.get('arm') else {}
                     row = requests('window-%d' % index, window['corpus'],
                         **{key: window[key] for key in ('slo', 'closed_clients', 'timeout_ms', 'window_s') if key in window})
-                    measured['windows'].append(dict(label=window['label'], measurements=row))
+                    if start:
+                        start['profiles']['after'] = control('GET', '/modelos/control/stats').get('instance_profiles', [])
+                    measured['windows'].append(dict(label=window['label'], measurements=row, **start))
                     measured['pass_'] &= not row.get('partial') and row.get('complete') == row.get('requests')
                     save(job/'window-results.json', measured)
                     if row.get('partial') and index + 1 < len(windows):
                         while any(model.get('live') for model in control('GET', '/modelos/control/stats')['models']):
                             time.sleep(.1)
+                if any(window.get('arm') for window in windows):
+                    from eval.paired import report
+                    measured['paired'] = report(measured['windows'])
+                    save(job/'window-results.json', measured)
             elif closed_batch:
                 # A closed scene's measurement IS the batch; the replay below would be a second, different
                 # measurement wearing the scene's name, and its 16 rows are not the batch's inputs.
