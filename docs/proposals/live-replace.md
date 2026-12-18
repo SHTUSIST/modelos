@@ -1,10 +1,10 @@
 # Proposal: replace the running ModelOS image in place while the GPU keeps running
 
-Status: a proposal for the repository owner. Section 10 lists the decisions it asks for. File references are at commit `f13a0818d`. Stage 1 of the plan is open as draft #157 and has been tested on the host only. Nothing else described here has been built, and nothing has been run on a GPU. Numbers marked "estimate" are arithmetic on existing receipts.
+Status: a proposal for the repository owner. Section 10 lists the decisions it asks for. File references are at commit `f13a0818d`. Stage 1 of the plan is open as #157 (changes requested on 2026-12-17) and has been tested on the host only. Nothing else described here has been built, and nothing has been run on a GPU. Numbers marked "estimate" are arithmetic on existing receipts.
 
 ## 1. Summary
 
-Today a running ModelOS can change exactly one kind of code without a reboot: a policy object attached to an Instance. #151 (open) would let that path work under load, by installing an object attached during a Step at the next Step boundary.
+Today a running ModelOS can change exactly one kind of code without a reboot: a policy object attached to an Instance. #151 (merged 2026-12-17) lets that path work under load, by installing an object attached during a Step at the next Step boundary.
 
 Every other change needs the full cold cycle:
 - a rebuild;
@@ -26,7 +26,7 @@ The case, in the order it carries weight (section 2 gives the details):
 - **Device resets.** In-place replacement causes 0 GPU resets per measured candidate, against 1 per cold boot. On this card a failed reset can leave the device reading 0xffff until the host reboots.
 - **Time, against a fair baseline.** For the 27B model, the time from start to first token falls from 10.506–10.846 s (measured) to an estimated 1.6–3.7 s, and the teardown disappears. Against a cold baseline that runs the GPU continuously and builds outside GPU time, with a 25-second measurement and a teardown that takes no time (T = 0), a cold A/B arm costs an estimated 1.24–1.35× the GPU time of an in-place arm. The upper end of 2.48× holds only if the teardown takes its full 30 s. With a 600-second window the ratio is 1.01–1.06×. In the measurement chain of section 6, at T = 0, in-place replacement pays only from the second decision per session. The case therefore rests mainly on reach below the driver, avoiding GPU resets and coverage, not on speed.
 
-**What is measured and what is not.** Every saving above is an estimate. The replacement time (R), the teardown time of a cold boot (T), the extra error that a replacement adds, and the drift over the real gap between measurements are not measured. Nothing has run on a GPU. The 1% error target covers 27B decode time per token only. It is estimated from 15 receipts whose windows were 2–4 s apart, and the 1.7% spread across cold boots that it is compared with comes from an analysis outside this repository. No 1% claim is made for 0.6B, for time to first token, or for Flash.
+**What is measured and what is not.** Every saving above is an estimate. The replacement time (R), the teardown time of a cold boot (T), the extra error that a replacement adds, and the drift over the real gap between measurements are not measured. Nothing has run on a GPU. The 1% error target covers 27B decode time per token only. It is estimated from 15 receipts whose windows were 2–4 s apart. Correction (2026-12-18): an earlier version compared it with a 1.7% spread across cold boots; that figure came from November Flash one-client windows of 5 requests and does not apply to 27B. Grouping the hourly 27B records in `results/bench` by unchanged `os/`, `models/`, `kernel/` and `kernels/` content gives a same-code spread between boots of 0.21–0.54% (5 groups of 6–12 boots), so cold boots alone resolve a 1% step with about 1–9 boots per arm. Precision is therefore not claimed as an advantage of in-place replacement; the case rests on coverage, reach below the driver, zero device resets and, with the KV option of section 5, a session that continues across the replacement. No 1% claim is made for 0.6B, for time to first token, or for Flash.
 
 One device run decides it (stage 5, section 9): after one cold boot, the incumbent is replaced by itself 9–10 times, inside an existing 30-minute GPU slot. The benefit is falsified if any of these happens (r and d are defined in section 6.2):
 - the median measured R is at least 7.0 s for 27B or 4.65 s for 0.6B. Then a session with a single decision loses to cold boots, and if R is at least the cold boot time plus T, no number of decisions per session wins;
@@ -78,7 +78,7 @@ The fair baseline counts GPU time only (section 7): the GPU runs continuously, b
 - per arm, 27B, with a 25-second measurement and T = 0: 35.5–35.8 s cold against 26.6–28.7 s in place, a ratio of 1.24–1.35×. The full range of 35.5–65.8 s and 1.24–2.48× in section 7 is reached only if the teardown takes its full 30 s (estimates; section 7 shows how they are built);
 - with a 600-second window the ratio falls to 1.01–1.06×;
 - in the measurement chain of section 6, a decision saves an estimated 21.5–28.5 s plus twice the teardown time for 27B, but at T = 0 the chain pays only from the second decision per session;
-- reaching a 1% error with cold boots alone would take about 22–25 boots per arm (estimate), because the single-window spread across cold boots is a median of 1.7% for the median time per output token. The 1.7% comes from an earlier noise analysis that is not in this repository, so treat it as an estimate. The 1% claim covers 27B decode time per token only, estimated from 15 receipts whose windows were 2–4 s apart; no 1% claim is made for 0.6B, for time to first token, or for Flash (section 6.5).
+- correction (2026-12-18): an earlier version said that reaching a 1% error with cold boots alone would take about 22–25 boots per arm, from a 1.7% single-window spread. That spread came from November Flash one-client windows and does not hold for 27B: the same-code spread between boots of 27B decode time per token in `results/bench` is 0.21–0.54%, so about 1–9 boots per arm suffice (n = 15.7 (s/d)^2 for a 1% step d). In-place replacement is not claimed to be more precise than cold boots. The 1% claim covers 27B decode time per token only, estimated from 15 receipts whose windows were 2–4 s apart; no 1% claim is made for 0.6B, for time to first token, or for Flash (section 6.5).
 
 Two larger figures are not claimed here. The build itself (builder 32.896 and 31.624 s, `analysis/g485-preparation-20261203.md:94-103`) still runs; the in-place build only skips the XZ compression and the disk writes. And the median time from commit to GPU result reported in #151 (1.57 h, p90 6.63 h) is dominated by the once-an-hour GPU check rule (`docs/design.md:331-333`), which this proposal does not change.
 
@@ -255,10 +255,12 @@ The cold suite stays unchanged and remains the reference.
 
 **Passing state between versions.** No engine-defined state crosses a replacement. The record holds what the GPU and the disks define: queue and channel positions, handles, physical ranges, and where weight bytes came from. A changed struct, a new field or a new placement algorithm in the new image cannot misread old state, because the new image rebuilds all of it. What is given up on purpose:
 - live requests (drained first);
-- KV and prefix contents;
+- KV and prefix contents, unless the KV option below is enabled;
 - expert usage counters;
 - tier measurements;
 - attached policy objects (the harness attaches them again).
+
+**Option: carry the KV of live sessions across a replacement (asks the owner, section 10).** The rule that no engine-defined state crosses a replacement can be relaxed for one kind of state, under the same exact-match rule that weights already use. The old image drains the requests to a Step boundary, writes into the record the physical ranges of each session's KV pages and the KV layout descriptor of its model (layer count, head geometry, page size, element type), and leaves those pages in VRAM. The new image reuses a session's pages only if its own layout descriptor for that model is byte-for-byte the one in the record; otherwise it drops them and the session is prefilled again, as today. No conversion code exists, so a changed layout can only cost a prefill, never a misread. Benefit: a 48,064-token session no longer pays a prefill of about 8.5 s after a replacement (estimate from existing 27B prefill receipts), and the demonstration "the model rewrites the driver beneath it, ModelOS replaces itself, and the session continues from the same token" becomes possible. Cost: about one page-range list per session in the record and one comparison per model in the new image.
 
 **Linking code into a running kernel.** Nothing is linked into a running image. The new image is the ordinary static kernel link. The policy loader's rule that a loaded object imports nothing stays as it is.
 
@@ -280,7 +282,7 @@ What remains open is whether the trimmed `head.S` accepts a physical load addres
 
 **What every replacement resets:**
 - all engine state, rebuilt from defaults as in a cold boot;
-- KV, the prefix cache and live requests, dropped;
+- KV, the prefix cache and live requests, dropped (with the KV option of section 5, the KV pages of drained sessions are kept when the layout descriptor matches exactly);
 - the GPU schedule controls, posted again from the new image's own settings;
 - the GPU L2 cache (flushed) and the GPU TLBs (fully invalidated);
 - every GPU page table beyond bootstrap, rebuilt;
@@ -333,7 +335,7 @@ For 27B decode time per token, the within-guest bracket error plus the assumed 0
 
 With R the replacement time and T the teardown, the per-decision saving over a cold A/B pair with the same windows is 21.5–28.5 s + 2T for 27B and 10.8–15.8 s + 2T for 0.6B. The session opening costs 32.8–36.3 s + T and 22.3–24.7 s + T. At T = 0, the in-place chain wins from the second decision per session for 27B, and from the second or third for 0.6B.
 
-The cold pair cannot reach 1% in any case: its single-window spread across boots is a median of 1.7% for the median time per output token (an estimate from a noise analysis outside this repository; see section 2.5). Matching 1% would take about 22–25 cold boots per arm (estimate). R (estimated at 1.6–3.7 s for 27B) and T are not yet measured.
+Correction (2026-12-18): an earlier version said the cold pair cannot reach 1%. For 27B decode time per token it can: the same-code spread between boots is 0.21–0.54% (section 2.5), so about 1–9 cold boots per arm suffice. The in-place chain is therefore compared with cold boots on GPU time, device resets and session continuity, not on precision. R (estimated at 1.6–3.7 s for 27B) and T are not yet measured.
 
 ### 6.7 Verification
 
@@ -403,11 +405,11 @@ Three systems keep GPU memory alive while a user-space engine is replaced. Their
 - **Dynamo fast recovery** (arXiv 2609.25451) lets engine processes reattach allocations that survive an engine failure. Its GPU Memory Service, which owns the weights, is released open-source software in the ai-dynamo/dynamo repository on GitHub ([ai-dynamo/dynamo](https://github.com/ai-dynamo/dynamo)), so it is not only a preprint.
 - **SwiftReboot** (arXiv 2612.16000) lets resources outlive engine processes and reuses, repairs or rebuilds them by their dependencies.
 
-All three keep the NVIDIA driver and the CUDA context fixed, so they cannot change what lies below the driver (section 2.3). This proposal changes that code. It keeps less above the driver than RSInfer does: it drains requests and drops KV and prefix contents at every replacement, where RSInfer keeps its state units. None of them replaces the driver, so they do not change the contribution described here.
+All three keep the NVIDIA driver and the CUDA context fixed, so they cannot change what lies below the driver (section 2.3). This proposal changes that code. By default it keeps less above the driver than RSInfer does: it drains requests and drops KV and prefix contents, where RSInfer keeps its state units. With the KV option of section 5 it keeps session KV as well, under an exact layout match. None of them replaces the driver, so they do not change the contribution described here.
 
 ### 8.4 This repository's own experiments
 
-The 2026-11-01 kernel-replacement experiments (section 3.3) came closest. The resident run kept weights, code and KV in GPU memory across a kexec from Linux to ModelOS, with a handoff pause median of 0.475 s. It had no control plane, because constructing a fresh resource manager failed at the running-WPR2 guard, and its old allocations stayed quarantined until QEMU exited (`results/archive/experiments/gpu-kexec/runs/resident/README.md`). This proposal continues the GSP queue itself, so the new image can post controls, and it frees the old image's page-table pages once their stale entries are cleared.
+The 2026-11-01 kernel-replacement experiments (section 3.3) came closest. The resident run kept weights, code and KV in GPU memory across a kexec from Linux to ModelOS, with a median of 2.418 s from the kexec marker to the first new token and 3.715 s of full pause (`results/archive/experiments/gpu-kexec/runs/resident/README.md`). (Correction, 2026-12-18: an earlier version gave this run a 0.475 s pause; 0.475 s is the HANDOFF-to-first-new-token time of the separate TCP state-cost experiment, against 1.354 s on full Linux, `results/archive/experiments/gpu-kexec/runs/state-cost/README.md`.) It had no control plane, because constructing a fresh resource manager failed at the running-WPR2 guard, and its old allocations stayed quarantined until QEMU exited (`results/archive/experiments/gpu-kexec/runs/resident/README.md`). This proposal continues the GSP queue itself, so the new image can post controls, and it frees the old image's page-table pages once their stale entries are cleared.
 
 ### 8.5 Live update that keeps a device running, and other OSes that drive an NVIDIA GPU
 
@@ -474,7 +476,7 @@ Otherworld, ReHype and Microreboot, which reboot an operating system, a hypervis
 | 4 | Drain, device resets, image staging, jump; 20 replacements in a CPU-only guest; `--warm` build; `eval/live.py` with the classification of section 4.6 | prod about +300 Rust, about +280 Python (estimate) | CPU-only QEMU | not started |
 | 5 | Device claim without reset, clearing of stale page tables; then one 30-minute GPU slot | prod about +200 (estimate) | one existing GPU slot | not started |
 
-**Relation to #151.** #151 (open) installs a policy object attached during a Step at the next Step boundary instead of refusing it. It stays the path for policy-only changes. After every in-place replacement the harness attaches the policy objects again, and with #151 that attach no longer has to find the Instance idle. No stage here depends on #151 being merged.
+**Relation to #151.** #151 (merged 2026-12-17) installs a policy object attached during a Step at the next Step boundary instead of refusing it. It stays the path for policy-only changes. After every in-place replacement the harness attaches the policy objects again, and with #151 that attach no longer has to find the Instance idle. No stage here depends on #151 being merged.
 
 **Stage 1, #157 (draft, branch `feat/live-replace-gpu-resume`).** It adds `os/gpu/bootstrap/resume.rs`: a `#[repr(C)]` `GpuResume` with fixed-width fields, no engine types and no digest, `Booted::record`, and `unsafe Booted::resume`, which sets posting and cache to none so the resumed owner posts the full schedule again. `Mapped::resume_at(tx, rx)` binds the queue at recorded positions; the default stays (0, 0). `Context::inherit` takes a `Cursor`: `Cursor::FRESH` keeps today's rule that the producer position is 0, and a recorded cursor is accepted only when the producer position equals the recorded one and the completion word holds the recorded value. There is no production caller yet.
 
@@ -504,7 +506,8 @@ Each step records its stage times, reused and read bytes, GSP positions and cont
 4. **No new gates.** The position and completion-word checks are device-safety refusals of the same kind as the existing ones (`gsp.rs:171-172`, `os/gpu/bootstrap.rs:137`). A refusal sends the candidate to a cold boot and is counted; it never decides whether a job passes (`AGENTS.md:37`).
 5. **No hashing.** The design computes no digests. The classification of section 4.6 is a path rule on `git diff --name-only`, and the disk check compares sizes and modification times. Git commit IDs are used only as Git's names for the two sides of a diff, which `AGENTS.md:36` allows.
 6. **Optional recovery stage.** Returning to the last good image when a candidate fails before it touches the GPU is a form of fault recovery. `docs/osdi/plan.md:147` (quote 185) defers fault recovery, so this stage is left out unless you lift that.
-7. **Paper.** Whether any of section 8 becomes a paper claim is the operator's decision (`AGENTS.md:18-19`). This proposal changes no paper text.
+7. **KV across a replacement.** Section 5 adds an option to keep the KV pages of drained sessions under an exact layout-descriptor match. It relaxes "No engine-defined state crosses a replacement" for this one kind of state. Without it, a 48,064-token session pays a new prefill of about 8.5 s after every replacement, and the session-continuity demonstration is not possible.
+8. **Paper.** Whether any of section 8 becomes a paper claim is the operator's decision (`AGENTS.md:18-19`). This proposal changes no paper text.
 
 ## 11. Risks, and what would send the work to the fallback
 
