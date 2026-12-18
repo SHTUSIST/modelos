@@ -339,7 +339,7 @@ impl Live {
             events: vec![None; EVENTS],
             runlists: crate::gpu::runlist::Runlists::empty(),
             schedule_table: crate::engine::policy::schedule::Table::configured(),
-            owner: Box::new(OwnerPolicy::new(crate::engine::policy::loaded::DEFAULT).expect("the default owner object loads")),
+            owner: Box::default(),
             activation,
             candidates: Vec::new(),
             post_cursor: 0,
