@@ -88,7 +88,7 @@ Two larger figures are not claimed here. The build itself (builder 32.896 and 31
 
 The design says: "A general framework that is easy to extend at run time (399): a new model is data, and new policies and kernels join a running system without a rebuild" (`docs/design.md:112-114`). It also says "A policy is loaded into a running Instance and attached to its hooks" (`docs/design.md:155-156`).
 
-The policy loader loads one ELF object that "imports nothing" (`os/engine/policy/loaded.rs:10-11`). The relocation resolves against an empty scope (`loaded.rs:156-160`). Attaching is refused while a Step is in flight (`os/engine/objects.rs:847-849`). A Step is one submission of GPU work for one model Instance.
+The policy loader loads one ELF object that "imports nothing" (`os/engine/policy/loaded.rs:10-11`). The relocation resolves against an empty scope (`loaded.rs:156-160`). Since #151, an object attached while a Step is in flight is kept and installed when that Step retires (`os/engine/objects.rs:857-862`, `:1631`). A Step is one submission of GPU work for one model Instance.
 
 Counting commits since 2026-11-01 shows how little this path covers. The count uses `git log --since=2026-11-01 --no-merges --name-only`, with files under `os/`, `models/`, `kernel/` and `kernels/`, excluding `*.md` and test files. It finds 4,551 commits that changed OS code. Only 3 touched nothing but `os/policy-*`.
 
@@ -193,7 +193,7 @@ The channel layouts themselves are not recorded. The new image parses them again
 These steps run on the owner core between engine passes, where `attach_policy` already runs (`os/engine/owner/mod.rs:203-206`):
 
 1. The harness uploads the new image in chunks of at most 4 MiB (`BODY_BYTES`, `os/server/http.rs:30`) to new routes under `/modelos/control/`. It then requests the replacement.
-2. The image stops admitting requests and waits until no Instance has a Step in flight (`objects.rs:847`).
+2. The image stops admitting requests and waits until no Instance has a Step in flight (`Instance::step_in_flight`, `objects.rs:1367`).
 3. It stops the GPU fault ring (`FaultBuffer::stop`, `os/gpu/fault_buffer.rs:126`) and the access counters (`Events::pause`, `os/gpu/device/events.rs:72`). Both write guest RAM that the new image would otherwise reuse (`events.rs:56-65`).
 4. It writes the handoff record.
 5. It resets every emulated I/O device that writes guest RAM:

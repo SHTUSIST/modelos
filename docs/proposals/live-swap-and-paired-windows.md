@@ -16,21 +16,24 @@ Three pull requests carry the first steps; each is host-tested only:
 - A policy is an ELF shared object loaded into a running Instance
   (`os/engine/policy/loaded.rs:147-181`), attached through
   `POST /modelos/control/policy-object/<id>` (`os/server/http.rs:214`,
-  `os/server/serve.rs:794-801`). It serves six hooks
+  `os/server/serve.rs:816-823`). It serves six hooks
   (`os/policy-abi/src/lib.rs:34-39`): placement, tier, draft, Join, route, plan.
 - The design already asks for this: "new policies and kernels join a running
   system without a rebuild" (`docs/design.md:113-114`), "A policy is loaded into
   a running Instance and attached to its hooks" (`docs/design.md:154-156`),
   "Every policy goes through a table (377)" (`docs/design.md:143-146`).
-- Gap 1: `Instance::attach_policy` refuses while a Step is in flight
-  (`os/engine/objects.rs:847-849`). The owner posts the next Step in the same
-  pass that polls the last one (`os/engine/owner_loop.rs:36-65`), and the control
-  reply runs between passes (`os/engine/owner/mod.rs:203-205`), so an Instance
-  under continuous load is refused every time (reading of the code; not run).
-  Every attach in the tree attaches to an idle Instance
-  (`os/engine/owner/registry_tests.rs:400-432`, `os/server/serve_tests.rs:563-630`,
-  `eval/boot.py:436-445`). No index row has a policy-object run (prior analysis:
-  0 of 4,725).
+- Gap 1 (resolved by #151, cfab7a26f): `Instance::attach_policy` refused while
+  a Step was in flight (`os/engine/objects.rs:847-849` at `f13a0818d`). The owner
+  posts the next Step in the same pass that polls the last one
+  (`os/engine/owner_loop.rs:36-65`), and the control reply runs between passes
+  (`os/engine/owner/mod.rs:203-205`), so an Instance under continuous load was
+  refused every time (reading of the code; not run). The object is now kept and
+  `poll_step` installs it at that Step's fence (`os/engine/objects.rs:857-862`,
+  `:1631`); one unit test attaches with a Step in flight
+  (`os/engine/objects_tests/tests.rs:722`). The other attaches in the tree attach
+  to an idle Instance (`os/engine/owner/registry_tests.rs:400-432`,
+  `os/server/serve_tests.rs:550-640`, `eval/boot.py:436-445`). No index row
+  has a policy-object run (prior analysis: 0 of 4,725).
 - Gap 2: pacing (`step_baseline`, `os/engine/objects.rs:1778-1791`;
   `schedule::Table::choose`, `os/engine/policy/schedule.rs:63-84`), admission
   (`os/engine/policy/admission.rs:81-110`) and the VRAM/RAM budget
@@ -61,8 +64,10 @@ check (`AGENTS.md:37`).
 
 1. **Install at the next Step boundary** (`feat/policy-attach-at-step-boundary`).
    An object attached while a Step is in flight is kept on the Instance and
-   installed by the next `submit_step`, after that Step's fence and before its
-   successor is sealed. The reply gains `installed`; the guest logs
+   installed by `poll_step` when the in-flight Step retires
+   (`os/engine/objects.rs:1631`), before its successor is sealed; `submit_step`
+   still installs one left waiting (`:1442`). Merged as #151. The reply gains
+   `installed`; the guest logs
    `ROLE_POLICY_INSTALLED instance= step= waited_ns=`. Record: `waited_ns` under
    load, Steps lost to the dropped prepared successor.
 2. **Pacing through the placement table.** Let `HOOK_PLACEMENT` return the Step

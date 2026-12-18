@@ -32,7 +32,7 @@ What this proposal does not claim:
 - The admission order is `admission::table` (`admission.rs:81`), called from `os/server/stage.rs:409`.
 - The budget functions are `budget.rs:78` (reclaim order), `:97` (value), `:132` (drain), `:147` (displace), `:166` (park order), `:199` (divide) and `:242` (wake order).
 - None of them is reachable from a loaded object. The loaded object's hooks are "which of the Instance's tables this round asks the policy to write" (`lib.rs:32-33`).
-- An attach is refused while a Step is in flight (`objects.rs:847`).
+- Since #151, an object attached while a Step is in flight is kept and installed when that Step retires (`objects.rs:853-863`; `poll_step` installs it at `objects.rs:1631`).
 
 ### 2.2 Decision work takes many trials, and each trial costs a build, a boot and a GPU slot
 
