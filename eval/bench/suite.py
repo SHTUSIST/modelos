@@ -657,7 +657,14 @@ def figure_inputs(report, history=()):
         path = Path(source)/'perf-done.json'
         data = json.loads(path.read_text()) if path.is_file() else {}
         counters = data.get('counters') or {}
+        timings = []
+        for index, window in enumerate((data.get('measurements') or {}).get('windows') or []):
+            raw = Path(source)/f'window-{index}-observed.jsonl'
+            observed = [json.loads(line) for line in raw.read_text().split('\n') if line.strip()] if raw.is_file() else []
+            timings.append(dict(label=window.get('label'), source=str(raw), requests=[{key: row.get(key) for key in
+                ('case_id', 'input_tokens', 'output_tokens', 'complete', 'ttft_ms', 'tpot_ms')} for row in observed]))
         rq5['native_counters'].append(dict(source=str(path), counters=counters, measurements=data.get('measurements'),
+            request_timings=timings,
             **{field: data.get(field) for field in ('cpu_cycles', 'threads', 'interrupts',
                 'cycle_boundary', 'thread_boundary', 'interrupt_boundary')}))
         inputs = Path(source)/'inputs.json'
