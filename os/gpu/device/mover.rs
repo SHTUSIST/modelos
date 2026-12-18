@@ -33,6 +33,8 @@ pub struct Mover<'a, 'c, D = GpuDevice<'a, 'c>> {
     empty: Option<Ticket>,
     pub(crate) pool: Option<&'c crate::gpu::copy::Pool<'c>>,
     copy: Option<(crate::gpu::copy::Lease<'c>, Channel<'c>)>,
+    /// Summed `busy_ns` of the Moves this Mover fenced; disk Moves of the same Step are not in it.
+    pub(crate) copy_busy_ns: u64,
 }
 impl<'a, 'c> Mover<'a, 'c> {
     /// Bind a producer-written operand list to an idle independent COPY channel.
@@ -67,6 +69,7 @@ impl<'a, 'c> Mover<'a, 'c> {
             empty: None,
             pool: None,
             copy: None,
+            copy_busy_ns: 0,
         }
     }
     /// Bind the owner's mapped command RAM, whose last word is its release.
@@ -176,6 +179,7 @@ impl<'a, 'c, D: BorrowMut<GpuDevice<'a, 'c>>> Device for Mover<'a, 'c, D> {
         if let Some(done) = &mut completion {
             if let Some((started, bytes)) = self.device.borrow_mut().copying.take() {
                 done.busy_ns = unsafe { crate::platform::envelope::role_now_ns() }.saturating_sub(started);
+                self.copy_busy_ns = self.copy_busy_ns.saturating_add(done.busy_ns);
                 if started != 0 && done.busy_ns != 0 && bytes != 0 {
                     let rate = (u128::from(bytes) * 1_000_000_000 / u128::from(done.busy_ns)) as u64;
                     let channel = &mut self.device.borrow_mut().channel;

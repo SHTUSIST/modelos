@@ -819,6 +819,7 @@ impl Upload<'static> {
                     (b" last_fenced_ns=", now),
                     (b" elapsed_ns=", now.saturating_sub(self.first_post.unwrap_or(now))),
                     (b" disk_outstanding_at_posts=", self.disk_outstanding_at_posts as u64),
+                    (b" copy_busy_ns=", body.gpu.as_ref().map_or(0, |gpu| gpu.copy_busy_ns)),
                 ],
             );
             Ok(true)
