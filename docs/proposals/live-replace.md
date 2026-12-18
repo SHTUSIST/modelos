@@ -36,7 +36,7 @@ One device run decides it (stage 5, section 9): after one cold boot, the incumbe
 
 **Motivation and contribution.** Evaluating agent-written candidates quickly and reusing weights already in VRAM are the motivation, not the contribution; engine-level systems already target both (section 8.3). The contribution is that the OS that is the GPU's only GSP-RM client replaces its whole image, including its own GPU driver, memory manager and page tables, while the firmware context, the channels and VRAM stay live and the new image re-binds the GSP queue at recorded cursors. The insight is that, with no host-side resource-manager object graph to rebuild, the device state after bootstrap reduces to a small record of device facts, so no per-version state-transfer code is needed (section 8.8).
 
-The first step is open as draft #157. It lets `os/gpu` resume a booted GSP message queue and its channels from recorded positions, which is the step where this repository's 2026-11-01 K2 experiment stopped.
+The first step is open as #157. It lets `os/gpu` resume a booted GSP message queue and its channels from recorded positions, which is the step where this repository's 2026-11-01 K2 experiment stopped.
 
 ## 2. The case for the work
 
@@ -468,7 +468,7 @@ Otherworld, ReHype and Microreboot, which reboot an operating system, a hypervis
 | Stage | What it proves | Size | Needs | Status |
 |---|---|---|---|---|
 | 0 | Split today's failing points by cause; measure teardown from existing launcher records; read the host's PCIe link state and ASPM policy | analysis only | no GPU | not started |
-| 1 | `os/gpu` continues a booted GSP queue and its channels from recorded positions, and posts the full schedule again at the next sequence number | prod +199/−20; test +101/−3; doc +12 | host | done as draft #157, host-tested |
+| 1 | `os/gpu` continues a booted GSP queue and its channels from recorded positions, and posts the full schedule again at the next sequence number | prod +199/−20; test +3/−3; doc +11 | host | open as #157, host-tested |
 | 2 | The handoff record, including the guest tick rate, is reserved before the first allocation, and arena import takes over held ranges | prod about +230; test about +60 (estimate) | host | not started |
 | 3 | Upload reuses VRAM weights only on an exact match, and counts misses | prod about +120; test about +50 (estimate) | host | not started |
 | 4 | Drain, device resets, image staging, jump; 20 replacements in a CPU-only guest; `--warm` build; `eval/live.py` with the classification of section 4.6 | prod about +300 Rust, about +280 Python (estimate) | CPU-only QEMU | not started |
@@ -476,15 +476,16 @@ Otherworld, ReHype and Microreboot, which reboot an operating system, a hypervis
 
 **Relation to #151.** #151 (open) installs a policy object attached during a Step at the next Step boundary instead of refusing it. It stays the path for policy-only changes. After every in-place replacement the harness attaches the policy objects again, and with #151 that attach no longer has to find the Instance idle. No stage here depends on #151 being merged.
 
-**Stage 1, #157 (draft, branch `feat/live-replace-gpu-resume`).** It adds `os/gpu/bootstrap/resume.rs`: a `#[repr(C)]` `GpuResume` with fixed-width fields, no engine types and no digest, `Booted::record`, and `unsafe Booted::resume`, which sets posting and cache to none so the resumed owner posts the full schedule again. `Mapped::resume_at(tx, rx)` binds the queue at recorded positions; the default stays (0, 0). `Context::inherit` takes a `Cursor`: `Cursor::FRESH` keeps today's rule that the producer position is 0, and a recorded cursor is accepted only when the producer position equals the recorded one and the completion word holds the recorded value. There is no production caller yet.
+**Stage 1, #157 (open, branch `feat/live-replace-gpu-resume`).** It adds `os/gpu/bootstrap/resume.rs`: a `#[repr(C)]` `GpuResume` with fixed-width fields, no engine types and no digest, `Booted::record`, and `unsafe Booted::resume`, which sets posting and cache to none so the resumed owner posts the full schedule again. `Mapped::resume_at(tx, rx)` binds the queue at recorded positions; the default stays (0, 0). `Context::inherit` takes a `Cursor`: `Cursor::FRESH` keeps today's rule that the producer position is 0, and a recorded cursor is accepted only when the producer position equals the recorded one and the completion word holds the recorded value. There is no production caller yet.
 
-Its two tests are self-contained, because the fixtures they would naturally extend (`booted()` and the existing handoff test) need retained assets that hosts without them lack:
+As first submitted, #157 carried two tests. They were self-contained, because the fixtures they would naturally extend (`booted()` and the existing handoff test) need retained assets that hosts without them lack:
 - `a_recorded_cursor_resumes_a_used_channel_once_its_last_release_completes` (`tests/gpu_native_handoff.rs`) failed first with `Busy` under the old rule. It passes, and the next copy-engine operation lands in ring entry 1 and rings the doorbell with token 29.
 - `a_resumed_queue_posts_the_whole_schedule_at_the_next_sequence` (`os/gpu/bootstrap/execution_schedule_tests.rs`) failed first with `Unsupported`. It passes: the five controls go out in order at sequences 705–709, and `record` round-trips to next sequence 710.
 - Binding at (0, 0) instead of the recorded positions fails the second test; removing the completion-word check fails the first.
 - The library suite gives 661 passed and 12 failed against 660 and 12 on `main`; the 12 are the same tests on both sides and need retained assets. Warning counts are equal. `./modelos test unit` and the kernel (`no_std`) build were not run.
+- The current head of #157 (`08f262161`) has neither test (`os/gpu/bootstrap/execution_schedule_tests.rs` is unchanged and does not contain the resumed-queue test). Its only test change passes `Cursor::FRESH` to the two `Context::inherit` calls in `tests/gpu_native_handoff.rs` (+3/−3); the resume path itself has no test there.
 
-These tests show on a host that the step K2 could not take is a property of ModelOS's own driver, that the existing refusals stay, and that a resumed GPU runs under the new image's settings, not its predecessor's. They do not show that GSP-RM accepts the re-posted controls from a resumed owner, that the queue and channel positions survive an image jump, or that the completion word proves consumption on Blackwell copy and compute engines. Stage 5 does.
+The two first-submitted tests showed on a host that the step K2 could not take is a property of ModelOS's own driver, that the existing refusals stay, and that a resumed GPU runs under the new image's settings, not its predecessor's. They did not show that GSP-RM accepts the re-posted controls from a resumed owner, that the queue and channel positions survive an image jump, or that the completion word proves consumption on Blackwell copy and compute engines. Stage 5 does.
 
 **Stage 4** also checks that the guest's `t=` against host time stays the same across the 20 replacements, which shows the tick rate is carried.
 
@@ -498,7 +499,7 @@ Each step records its stage times, reused and read bytes, GSP positions and cont
 
 ## 10. Decisions for the owner
 
-1. **Test lines.** Stages 1–3 add tests for a capability that has none today, so net Rust test lines are positive. The template requires explicit approval for that (`.github/pull_request_template.md:11`, `:49`). #157 asks for +98 net Rust test lines.
+1. **Test lines.** Stages 1–3 add tests for a capability that has none today, so net Rust test lines are positive. The template requires explicit approval for that (`.github/pull_request_template.md:11`, `:49`). #157 first asked for +98 net Rust test lines; its current head changes test Rust by +3/−3, so stage 1 no longer needs this approval.
 2. **GPU cadence.** Stage 5 runs inside an existing hourly slot (`docs/design.md:331-333`). Whether to use in-place replacement to check more often is your decision; this proposal does not change the rule.
 3. **One image.** The proposal reads "one image and one base" (`AGENTS.md:13`) and "Every product has one build output" (`AGENTS.md:10`) as allowing the incoming image to exist only in guest RAM during a replacement. Please confirm.
 4. **No new gates.** The position and completion-word checks are device-safety refusals of the same kind as the existing ones (`gsp.rs:171-172`, `os/gpu/bootstrap.rs:137`). A refusal sends the candidate to a cold boot and is counted; it never decides whether a job passes (`AGENTS.md:37`).

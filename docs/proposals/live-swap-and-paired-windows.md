@@ -5,11 +5,13 @@ for, or run on, a GPU. Numbers marked (prior analysis) come from an analysis of
 this repository's `results/` and git history made outside the repository on
 2026-12-16; every other claim cites a line.
 
-Three pull requests carry the first steps; each is host-tested only:
+Three pull requests carried the first steps; each was host-tested only:
 
-- `fix/flash-window-policy-hooks`: gap 3 below.
-- `feat/policy-attach-at-step-boundary`: stage 1 below.
-- `feat/resident-paired-windows`: the paired-window driver in the last part.
+- `fix/flash-window-policy-hooks`: gap 3 below; merged as #150 (59bd9c93b).
+- `feat/policy-attach-at-step-boundary`: stage 1 below; merged as #151
+  (cfab7a26f).
+- `feat/resident-paired-windows`: the paired-window driver in the last part;
+  #152, closed without merge.
 
 ## What exists
 
@@ -38,11 +40,11 @@ Three pull requests carry the first steps; each is host-tested only:
   object writes. Pacing alone changed in five commits recorded at
   `docs/todo.md:458` (e8609c447, 4476efb6e, 676c4d480, 4755f14af, 1353e8918),
   each needing a rebuild, a reboot and a GPU run.
-- Gap 3: `tests/support/flash_window_policy.rs` does not export
+- Gap 3, fixed by #150: `tests/support/flash_window_policy.rs` did not export
   `mos_policy_hooks`, which the loader has required since 0319f8ea7
-  (`loaded.rs:170-172`), so `flash-image-decoder --policy` refuses it with
-  "invalid policy object" (reproduced on a host build). Fixed separately in
-  `fix/flash-window-policy-hooks`.
+  (`loaded.rs:170-172`), so `flash-image-decoder --policy` refused it with
+  "invalid policy object" (reproduced on a host build). #150 added the export
+  (`tests/support/flash_window_policy.rs:19`).
 
 ## The line between the fixed base and the swappable part
 
@@ -129,12 +131,13 @@ cost more than one Step's preparation, stage 1 is revisited before stage 2.
 ## Ranking candidates in one guest (paired windows)
 
 A swap that does not need a reboot still needs a measurement that does not
-need one. `feat/resident-paired-windows` adds `scene.paired`: one guest, one
+need one. #152 (closed, not merged) proposed `scene.paired`: one guest, one
 frozen corpus, a discarded warm-up window, A/A blocks, then A/B blocks ordered
 A B B A and B A A B. Before every window the driver drains the Instance, applies
 the arm (an exact policy-object body and/or a named policy), parks and wakes
-the Instance, and flushes prefix lookups. `eval/paired.py` reports numbers
-only.
+the Instance, and flushes prefix lookups. `eval/paired.py` would report
+numbers only. Neither `scene.paired` nor `eval/paired.py` is in the
+repository.
 
 Why one guest: in `results/index.jsonl`, the cold-boot alternation of
 `fixed450` against `auto` at one commit (820ab0e0) gives -9.65% and -9.42%

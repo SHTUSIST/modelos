@@ -1,6 +1,6 @@
 # Decision space: cross-model decisions as one loadable object, compared inside one boot
 
-Proposal for the coordinator's review and the owner's decisions. This lane does not edit `docs/design.md` (AGENTS.md:24-32). Repository evidence was read at f13a0818d on 2026-12-17. Every path:line below refers to that commit. Stage 1 exists as pull request #158 (draft, open, branch `feat/decision-space-owner-schedule`); where it differs from the plan, section 6 says so and the design text below follows what #158 built.
+Proposal for the coordinator's review and the owner's decisions. This lane does not edit `docs/design.md` (AGENTS.md:24-32). Repository evidence was read at f13a0818d on 2026-12-17. Every path:line below refers to that commit. Stage 1 exists as pull request #158 (open, branch `feat/decision-space-owner-schedule`); where it differs from the plan, section 6 says so and the design text below follows what #158 built.
 
 ## 1. Summary
 
@@ -91,7 +91,7 @@ If the object refuses or fails the check:
 - a refusal counter goes up. In #158 it is a field of `OwnerPolicy`; it reaches `/modelos/control/stats` with the per-hook counters of section 4.5;
 - no job fails.
 
-An object that does not serve `HOOK_SCHEDULE` is accepted by #158 and then behaves like a refusal, without counting one. #158 states this as a known limit.
+An object that does not serve `HOOK_SCHEDULE` is refused by #158 at load: `OwnerPolicy::new` returns Invalid and the POST answers `accepted:false`. Every refusal of the hook is counted.
 
 This is the same rule the plan hook follows today: `os/engine/policy/loaded_tests.rs:214`, `an_absent_refused_or_empty_plan_has_no_builtin_replacement`.
 
@@ -224,24 +224,25 @@ The owner object follows the same pattern.
 - **`docs/design.md:19-21` and `docs/algorithms.md:5`, no tuning before the algorithms match.** Stages 1 to 4 move existing rules and check them against old receipts; that is fidelity work, not tuning. Stage 5 is tuning. As written the gate is global, and rows F3, F7, F8 and F9 read **different** (`docs/algorithms.md:19`, `:23-25`).
 - **`docs/design.md:331-333`, GPU checks at most hourly, 30 minutes each.** Each device check below fits in one existing slot.
 - **`AGENTS.md:8` and `:13`, one build directory and one image.** Objects are built by the policy build (`os/build.rs:44-62`) in its own target directory. The image is unchanged.
-- **Pull request template, `:11` and `:48`.** Stage 1 moves existing code behind a hook whose production caller is the default object, so it adds no unused knob. #158 asks for explicit approval of +27 net Rust test lines (section 6).
+- **Pull request template, `:11` and `:48`.** Stage 1 moves existing code behind a hook whose production caller is the default object, so it adds no unused knob. At its current head #158 lowers net Rust test lines (-17, section 6), so it needs no approval under `:11`.
 
 ## 6. Staged plan
 
-**Stage 1. Owner schedule object: #158 (draft, host-tested).**
+**Stage 1. Owner schedule object: #158 (open, host-tested).**
 - Content: `HOOK_SCHEDULE`; the decision and the pacing baseline move into `os/policy-default/src/schedule.rs`; `OwnerPolicy`; `POST /modelos/control/owner-object`; the contract and refusal counter; ABI version 21. `docs/design-status.md` row 36 and `os/engine/README.md` are updated.
-- Size, as built: production Rust +246/-59; test Rust +74/-54, net +20, or +27 counting the `os/policy-sample` fixture (+10/-3); docs +4/-1. The plan estimated about +215/-50 and a net of about +25.
+- Size at the current head `fa41be901`: production Rust +289/-75, which includes the pacing-baseline test moved into `os/policy-default/src/schedule.rs`; test Rust +19/-36, net -17; the `os/policy-sample` fixture +1/-1; docs +4/-1. As first submitted: production +246/-59, test +74/-54, net +20, or +27 with the fixture (+10/-3). The plan estimated about +215/-50 and a net of about +25.
 - Where #158 differs from the plan:
   - **Dispatch.** Each contender has its own `dispatch` field instead of one bit in a 64-bit mask, so the contract has no out-of-range bit to check.
   - **State.** The pacing baseline lives in each contender's `kept` words, carried by the engine, instead of a table in the object's static memory. The object needs no allocator and no fixed quota.
   - **Install.** The POST loads the object into a one-slot mailbox, and the next pass installs it, instead of the handler installing it directly between passes.
-  - **Refusal.** The engine keeps the rule that a shared channel with a Step in flight holds a contender back. On a refusal every contender whose channel is free may post, rather than every contender. An object that does not serve the hook behaves like an uncounted refusal. A deadline of exactly 0 now means none. The refusal counter is not yet in `/modelos/control/stats`.
-- Tests, as reported in #158:
+  - **Refusal.** The engine keeps the rule that a shared channel with a Step in flight holds a contender back. On a refusal every contender whose channel is free may post, rather than every contender. `OwnerPolicy::new` refuses an object that does not serve the hook (the POST answers `accepted:false`). A deadline of exactly 0 now means none. The refusal counter is not yet in `/modelos/control/stats`.
+- Tests, as #158 first reported them:
   - RED on main: the route check fails with "owner-object answered Unknown"; the new test does not compile, because `OwnerPolicy` and `Contender` do not exist.
   - GREEN: `an_owner_object_decides_the_cross_instance_schedule_and_swaps_without_a_rebuild`, the 4 schedule tests, the 14 `owner_loop` tests and the route test. The new test installs the default object (a 30 ms prefill Step is held behind a 5 ms decode deadline), installs the sample object (not held), installs the default again (held again), checks that the pacing baseline follows a short-Step observation, and checks that a stub writing an invalid `high` is refused and counted. The pacing-baseline test in `os/engine/objects_tests/tests.rs` is folded into it.
   - A mutation of the baseline step makes the new test fail.
   - An equivalence check, not committed: 13,996 random calls gave identical dispatch vectors and runlist plans for the deleted code and the new object.
   - The test suites have the same pass and fail counts on main and on #158; the failures are the same tests (missing retained assets). Not run: the kernel target build and `./modelos test unit`.
+- Tests at the current head `fa41be901`: the tests #158 added are removed, to be written test-first by the maintainers (the owner-object schedule and swap test, the owner-object route assertion, and the `os/policy-sample` fixture they used). The pacing-baseline test moves unchanged from `os/engine/objects_tests/tests.rs` to `os/policy-default/src/schedule.rs` (`step_baseline_follows_short_steps_and_damps_long_ones`). The refusal of an object without `HOOK_SCHEDULE` has no test.
 - Proves on the host: the cross-Instance schedule is a loaded object's decision, and a swap needs no rebuild.
 
 **Stage 1 device check (one 30-minute slot, one boot, RQ1 count-6 scene).**
@@ -275,7 +276,7 @@ The owner object follows the same pattern.
 
 ## 7. Decisions for the owner
 
-1. Approve +27 net Rust test lines for stage 1, as #158 requests (template `:11`). Without the approval, the refusal test is dropped and the contract path is left untested.
+1. No test-line approval is needed for stage 1: #158's current head lowers net Rust test lines by 17 (template `:11`). It no longer carries the refusal test, so the contract path stays untested until that test is written.
 2. Allocate one 30-minute device slot for stage 1 and one for stage 4.
 3. For stage 5:
    - whether the tuning gate in `docs/algorithms.md:5` may be read per decision area;
