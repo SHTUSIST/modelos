@@ -824,7 +824,10 @@ def figure_numbers(report, history=()):
                 if p50 is not None or p99 is not None:
                     values = sorted(r[metric+'_ms'] for r in observed if r.get(metric+'_ms') is not None)
                     median = (values[(len(values)-1)//2]+values[len(values)//2])/2 if values and len(values) == n else None
-                    metrics[metric+'_ms'] = dict(median=median, p50=p50, p99=p99, n=n, unit='ms',
+                    # The client ranks TTFT and complete latency over every offer (no first token
+                    # ranks as infinite) but TPOT only over completed requests, so its basis can be below n.
+                    basis = n if metric != 'tpot' else len(values) if observed else None
+                    metrics[metric+'_ms'] = dict(median=median, p50=p50, p99=p99, n=n, samples=basis, unit='ms',
                         boundary=measured.get('dispatch_boundary', measured.get('boundary')), source=source)
             samples('cached_input_tokens', [r['cached_input_tokens'] for r in observed
                 if r.get('cached_input_tokens') is not None], 'tokens',

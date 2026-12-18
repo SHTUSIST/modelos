@@ -168,6 +168,13 @@ Missing inputs remain null; trace does not alter request lengths. A native RQ5
 receipt missing CPU cycles, threads or interrupts remains incomplete.
 Use the next scheduled hour to verify a change; do not dispatch another device run.
 
+Replay TTFT, TPOT and complete-latency metrics keep `n` as the offered request
+count and add `samples`, the number of values their percentiles rank. TTFT and
+complete latency rank every offer, so `samples` equals `n`; TPOT ranks only
+completed requests, so a Flash sample20 window with 2 of 5 requests complete
+reads `n=5, samples=2`. It is null when the window has no per-request rows.
+Exit status and batch completeness are unchanged.
+
 The explicit RQ3 dispatch retains its original scene definitions and point caps;
 it no longer takes an automatic main-figure window. Its existing Copy, Pages,
 Faults and Counters receipts remain available to figure export.
