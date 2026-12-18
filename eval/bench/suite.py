@@ -5,6 +5,7 @@ Run from an execution worktree: python3 eval/bench/suite.py --out /absolute/new-
 Budget censoring is recorded separately from completing the frozen experiment.
 """
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -814,6 +815,18 @@ def figure_numbers(report, history=()):
             if part == 'RQ1' and not row['partial'] and observed and len(observed) == n:
                 row['request_cohort'] = [[r.get(k) for k in ('case_id', 'model_id', 'due_offset_ns')] for r in observed]
             row['requests'] = dict(offered=n, complete=(n if linux.get('complete') else None) if linux else measured.get('complete'))
+
+            def validity(observed):
+                # Token IDs beside the timing, so an all-zero or one-token stream reads differently from a good one.
+                ids = [t for r in observed for t in (r.get('output_ids') or []) if isinstance(t, int) and not isinstance(t, bool)]
+                counts = Counter(ids)
+                return dict(requests_with_ids=sum(bool(r.get('output_ids')) for r in observed),
+                    complete_requests=sum(bool(r.get('complete')) for r in observed), output_tokens=len(ids),
+                    zero_id_fraction=counts[0]/len(ids) if ids else None, distinct_ids=len(counts),
+                    most_common_id_fraction=max(counts.values())/len(ids) if ids else None,
+                    source=str(raw) if raw.is_file() else None,
+                    boundary='Token IDs the client received for this point; recorded beside its timing, never a pass condition')
+            row['output_validity'] = validity(observed)
             if linux:
                 for key in ('ttft', 'tpot'):
                     samples(key+'_ms', [r[key+'_ns']/1e6 for r in linux.get('requests') or []
@@ -911,7 +924,8 @@ def figure_numbers(report, history=()):
                     if metrics:
                         rows.append(dict({k: v for k, v in row.items() if k not in ('measurements', 'jobs')},
                             point=label.replace('-modelos-sample20', '-'+model), model=model,
-                            metrics=metrics, requests=dict(offered=len(members), complete=sum(bool(r.get('complete')) for r in members))))
+                            metrics=metrics, requests=dict(offered=len(members), complete=sum(bool(r.get('complete')) for r in members)),
+                            output_validity=validity(members)))
         return rows
 
     numbers = []

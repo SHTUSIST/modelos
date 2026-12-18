@@ -95,6 +95,14 @@ large-model count the complete 1740-second cap. Small-model windows retain the
 7.6-second arrival prefix (scaled by 0.5/rate), original lengths, SLOs and model
 bindings. `rotating_points` records every original candidate.
 
+Each `figure_numbers` row also carries `output_validity`, read from the same
+`*-observed.jsonl` as its timing: requests with token IDs, complete requests,
+output tokens, the fraction of IDs equal to 0, distinct IDs and the share of the
+most common ID. It is a reading beside the timing, never a pass condition, and
+changes no exit status or job selection; without recorded `output_ids` the
+fractions stay null. An all-zero stream, as Flash produced in December, then
+reads differently from a good one in `results/bench/`.
+
 Hourly RQ4 runs each native W2 coordinate independently of the long W1 sample:
 300 seconds per 27B point and 420 per Flash point, inside the same slot. The
 five original W1 requests keep a separate 1740-second candidate.
