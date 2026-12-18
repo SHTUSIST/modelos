@@ -188,7 +188,7 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const c_void, count: c_int) -> 
 /// halt until the next timer, which is what `pause` means here.
 ///
 /// # Safety
-/// Interrupts off, then halt: a device wake is the only way out.
+/// Interrupts on, then halt: the next interrupt (timer or device) ends it.
 #[no_mangle]
 pub unsafe extern "C" fn pause() -> c_int {
     core::arch::asm!("sti", "hlt", options(nomem, nostack));
