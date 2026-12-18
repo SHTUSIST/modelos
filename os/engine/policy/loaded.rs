@@ -419,24 +419,27 @@ pub struct OwnerPolicy {
 }
 
 impl OwnerPolicy {
+    /// Load the owner's object. One that does not serve `HOOK_SCHEDULE` is
+    /// `Invalid`, as one that does not export `mos_policy_hooks` is.
     pub fn new(bytes: &[u8]) -> crate::Result<Self> {
-        Ok(Self { object: Loaded::new(bytes)?, view: Default::default(), last: Default::default(), refusals: 0 })
+        let object = Loaded::new(bytes)?;
+        if !object.serves(abi::HOOK_SCHEDULE) {
+            return Err(crate::Error::Invalid);
+        }
+        Ok(Self { object, view: Default::default(), last: Default::default(), refusals: 0 })
     }
     /// Bytes the object's segments occupy.
     pub fn bytes(&self) -> usize {
         self.object._object.map_len()
     }
     /// The schedule hook over `view`: the contenders with their dispatch
-    /// bits, and the one whose Compute runlist runs High. `None` when the
-    /// object does not serve it or refuses, or its High is no contender on a
+    /// bits, and the one whose Compute runlist runs High. `None`, counted in
+    /// `refusals`, when the object refuses or its High is no contender on a
     /// Compute runlist.
     pub(crate) fn schedule(&mut self, view: impl Iterator<Item = abi::Contender>, now: u64) -> Option<(&[abi::Contender], Option<usize>)> {
         core::mem::swap(&mut self.view, &mut self.last);
         self.view.clear();
         self.view.extend(view.map(|c| abi::Contender { kept: self.last.iter().find(|l| l.id == c.id).map_or([0; 2], |l| l.kept), ..c }));
-        if !self.object.serves(abi::HOOK_SCHEDULE) {
-            return None;
-        }
         let mut schedule = abi::Schedule { contenders: self.view.as_mut_ptr(), len: self.view.len() as u32, now, high: -1 };
         let mut context = abi::Context { hooks: abi::HOOK_SCHEDULE, schedule: &mut schedule, ..Default::default() };
         let decided = (self.object.entry)(&mut context) == abi::OK;
@@ -447,6 +450,13 @@ impl OwnerPolicy {
             return None;
         }
         Some((&self.view, high))
+    }
+}
+
+/// The default object (`DEFAULT`) as the owner's.
+impl Default for OwnerPolicy {
+    fn default() -> Self {
+        Self::new(DEFAULT).expect("the default owner object loads")
     }
 }
 

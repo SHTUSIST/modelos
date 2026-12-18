@@ -7,15 +7,14 @@
 //! loads the result, and nothing in the image links it. What it writes is
 //! deliberately visible in a table: the fixed PCIe share 3, the RAM walk in
 //! LRU order, no tail skip; and, when the model has a Join bank, every key
-//! that is not resident in VRAM goes to the CPU under the Scan strategy. As
-//! the owner's object it never holds a Step back and raises no runlist.
+//! that is not resident in VRAM goes to the CPU under the Scan strategy.
 
 #![no_std]
 
 extern crate compiler_builtins;
 
 use modelos_policy_abi::{
-    Context, Join, HOOK_DRAFT, HOOK_JOIN, HOOK_PLACEMENT, HOOK_PLAN, HOOK_ROUTE, HOOK_SCHEDULE, HOOK_TIER, OK,
+    Context, Join, HOOK_DRAFT, HOOK_JOIN, HOOK_PLACEMENT, HOOK_PLAN, HOOK_ROUTE, HOOK_TIER, OK,
 };
 
 #[panic_handler]
@@ -27,9 +26,9 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 #[no_mangle]
 pub static mos_policy_version: u32 = modelos_policy_abi::VERSION;
 
-/// The hooks this object serves: every one.
+/// The hooks this object serves: every one but the owner's `HOOK_SCHEDULE`.
 #[no_mangle]
-pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOOK_JOIN | HOOK_ROUTE | HOOK_PLAN | HOOK_SCHEDULE;
+pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOOK_JOIN | HOOK_ROUTE | HOOK_PLAN;
 
 #[no_mangle]
 pub extern "C" fn mos_policy(context: *mut Context) -> i32 {
@@ -58,12 +57,6 @@ pub extern "C" fn mos_policy(context: *mut Context) -> i32 {
             if let Some(first) = ready.first() { batch.first = first.work.handle.slot; }
         }
         context.plan = modelos_policy_abi::Plan::default();
-    }
-    if context.hooks & HOOK_SCHEDULE != 0 {
-        if let Some(schedule) = unsafe { context.schedule.as_mut() } {
-            for c in unsafe { core::slice::from_raw_parts_mut(schedule.contenders, schedule.len as usize) } { c.dispatch = 1; }
-            schedule.high = -1;
-        }
     }
     // The route hook: the cheapest measured tier, and the mechanism's own
     // choice when nothing is measured. A zero latency is unknown, not free.

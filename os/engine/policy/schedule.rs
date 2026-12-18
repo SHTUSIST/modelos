@@ -113,7 +113,6 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::policy::loaded::tests::owner;
     use crate::gpu::channel::Engine as Channel;
     fn contender(id: u64, class: Class, channel: i32, deadline: Option<u64>) -> Candidate {
         Candidate { id, class, channel, deadlines: (deadline, deadline), in_flight: 1, observed: 1, ..Candidate::default() }
@@ -126,37 +125,37 @@ mod tests {
         let due = contender(3, Class::Latency, 2, Some(90));
         let later = contender(4, Class::Latency, 3, Some(120));
         let high = |all: &mut [Candidate]| {
-            let lists = Table::DEFAULT.choose(&mut owner(), all, &held, 0).unwrap_or(held);
+            let lists = Table::DEFAULT.choose(&mut Default::default(), all, &held, 0).unwrap_or(held);
             (0..Runlists::MAX).find(|&at| lists.get(at).unwrap().priority == Priority::High)
         };
-        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [batch], &held, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut Default::default(), &mut [batch], &held, 0), None);
         assert_eq!(high(&mut [batch, chat]), Some(1));
         assert_eq!(high(&mut [batch, chat, later, due]), Some(2));
         assert_eq!(high(&mut [Candidate { deadlines: (Some(1), None), ..due }, later]), Some(3));
         let twin = Candidate { id: 9, channel: 3, ..due };
         assert_eq!(high(&mut [twin, due]), Some(2));
-        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [Candidate { in_flight: 0, ..chat }], &held, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut Default::default(), &mut [Candidate { in_flight: 0, ..chat }], &held, 0), None);
         let off = Table { priority: false, ..Table::DEFAULT };
-        assert_eq!(off.choose(&mut owner(), &mut [chat, due], &held, 0), None);
+        assert_eq!(off.choose(&mut Default::default(), &mut [chat, due], &held, 0), None);
         let wfi = Table { preemption: false, ..Table::DEFAULT };
-        let fenced = wfi.choose(&mut owner(), &mut [batch, chat], &held, 0).unwrap();
+        let fenced = wfi.choose(&mut Default::default(), &mut [batch, chat], &held, 0).unwrap();
         for at in 0..2 { assert_eq!(fenced.get(at).unwrap().preemption, Preemption::Fence); }
     }
     #[test]
     fn the_holders_compute_list_becomes_high_and_the_other_low() {
         let held = Runlists::of([Channel::Compute, Channel::Compute, Channel::Copy, Channel::Copy].into_iter());
         let contender = contender(7, Class::Latency, 0, None);
-        let moved = Table::DEFAULT.choose(&mut owner(), &mut [contender], &held, 0).unwrap();
+        let moved = Table::DEFAULT.choose(&mut Default::default(), &mut [contender], &held, 0).unwrap();
         assert_eq!(moved.get(0).unwrap().priority, Priority::High);
         assert_eq!(moved.get(1).unwrap().priority, Priority::Low);
         for at in 2..4 { assert_eq!(moved.get(at), held.get(at)); }
-        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [contender], &moved, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut Default::default(), &mut [contender], &moved, 0), None);
         let fenced = moved.with_preemption(|_| Some(Preemption::Fence));
-        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [contender], &fenced, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut Default::default(), &mut [contender], &fenced, 0), None);
         let copy = Candidate { channel: 2, ..contender };
-        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [copy], &held, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut Default::default(), &mut [copy], &held, 0), None);
         let lone = Runlists::of([Channel::Compute, Channel::Copy].into_iter());
-        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut [contender], &lone, 0), None);
+        assert_eq!(Table::DEFAULT.choose(&mut Default::default(), &mut [contender], &lone, 0), None);
     }
     #[test]
     fn explicit_classes_and_priority_ablation_produce_the_binding_table() {
@@ -177,11 +176,11 @@ mod tests {
             ..contender(2, Class::Batch, 1, None) };
         let dispatch = |table: Table, pair: [Candidate; 2], held: &Runlists| {
             let mut rows: [Candidate; 98] = core::array::from_fn(|i| Candidate { id: i as u64 + 1, in_flight: 0, ..pair[i % 2] });
-            table.choose(&mut owner(), &mut rows, held, now); [rows[96].dispatch, rows[97].dispatch]
+            table.choose(&mut Default::default(), &mut rows, held, now); [rows[96].dispatch, rows[97].dispatch]
         };
         let pick = |short, long| dispatch(Table::DEFAULT, [short, long], &held);
         assert_eq!(pick(short, long), [true, false]);
-        let choice = Table::DEFAULT.choose(&mut owner(), &mut [short, long], &held, now);
+        let choice = Table::DEFAULT.choose(&mut Default::default(), &mut [short, long], &held, now);
         assert_eq!(choice.unwrap().get(0).unwrap().priority, Priority::High);
         let later = Candidate { deadlines: (Some(now + 600), Some(now + 600)), ..short };
         assert_eq!(pick(later, long), [true, true]);
@@ -196,14 +195,14 @@ mod tests {
         for other in [late, long] { assert_eq!(pick(Candidate { deadlines: (None, None), ..short }, other), [true, true]); }
         let overdue = Candidate { state: crate::InstanceState::Ready, deadlines: (Some(now - 501), None), in_flight: 0, ..long };
         let mut rows = [short, overdue];
-        assert_eq!(Table::DEFAULT.choose(&mut owner(), &mut rows, &held, now).unwrap_or(held).get(1).unwrap().priority, Priority::High);
+        assert_eq!(Table::DEFAULT.choose(&mut Default::default(), &mut rows, &held, now).unwrap_or(held).get(1).unwrap().priority, Priority::High);
         assert_eq!([rows[0].dispatch, rows[1].dispatch], [true, true], "aged work no longer yields to shorter work");
         for channel in [-1, short.channel] {
             let mut rows = [short, Candidate { channel, ..overdue }];
-            Table::DEFAULT.choose(&mut owner(), &mut rows, &held, now);
+            Table::DEFAULT.choose(&mut Default::default(), &mut rows, &held, now);
             assert_eq!([rows[0].dispatch, rows[1].dispatch], [false, false]);
             rows[0].in_flight = 0;
-            Table::DEFAULT.choose(&mut owner(), &mut rows, &held, now);
+            Table::DEFAULT.choose(&mut Default::default(), &mut rows, &held, now);
             assert_eq!([rows[0].dispatch, rows[1].dispatch], [false, true], "drain, then post the older Step");
         }
         let off = Table { priority: false, ..Table::DEFAULT };

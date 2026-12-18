@@ -51,3 +51,20 @@ pub fn choose(schedule: &mut Schedule) {
         .min_by_key(|(_, c)| (aged.is_none_or(|(id, _)| id != c.id), c.due_next == 0, due(c.due_next).or(due(c.due_first)).unwrap_or(u64::MAX), c.id))
         .map_or(-1, |(at, _)| at as i32);
 }
+
+/// The Step baseline: the first Step sets it, a shorter Step takes it at
+/// once, a longer one moves it an eighth of the way.
+#[test]
+fn step_baseline_follows_short_steps_and_damps_long_ones() {
+    assert_eq!(baseline(0, 800), 800, "the first Step sets it");
+    assert_eq!(baseline(800, 800), 800);
+    assert_eq!(baseline(800, 300), 300, "a shorter Step takes it at once");
+    assert_eq!(baseline(800, 1600), 900, "a longer Step moves it an eighth");
+    assert_eq!(baseline(100, 100_000), 100 + 99_900 / 8);
+    let mut held = 1000;
+    for _ in 0..4 {
+        let next = baseline(held, 1_000_000);
+        assert!(next > held && next < 1_000_000);
+        held = next;
+    }
+}
