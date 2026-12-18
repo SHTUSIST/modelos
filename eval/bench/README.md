@@ -132,6 +132,17 @@ After a scene or suite repair, a failed control gets one marker named for that
 repair commit; the previous marker and raw attempt remain. No extra device slot
 is dispatched. Frozen paper files and request settings remain unchanged.
 
+Each `figure_numbers` row also carries `previous`: the latest earlier row of
+the same point, scene, corpus basename and offered request count on the same
+runner, read from `results/bench/`. Per metric it records the previous and
+current statistic (`value`, else `p50`; RQ3 TTFT uses `p99` as in baseline
+selection) and their ratio, plus the earlier commit, job, exit code, request
+counts and `source_changed` (`git diff --quiet` over `os`, `models`,
+`kernel`, `kernels`; null when that commit is unknown). The suite log prints
+one line per compared metric. It is a number beside the measurement, not a
+verdict: it changes no exit code, `batch_complete`, job selection or
+`metrics`, and figure selection does not read it.
+
 `rq1-count-2-aegaeon` runs "Aegaeon's policy, reimplemented" on the existing
 vLLM 0.30/kvcached stack, with serial logical prefill/decode phases on one GPU.
 The original count-2 requests, model IDs and SLO are shared with ModelOS. Before
