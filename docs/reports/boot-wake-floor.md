@@ -95,6 +95,25 @@ Receipts: `bench-rq1-count-6-modelos-1795846638875146452` and the other
 `ROLE_IMAGE activation_total` from the same function). Medians of wakes after each
 instance's first activation, 0.6B instances 1/3/5/6, 8B instances 2/4.
 
+These medians are from 2026-11-28 (a38b32dd0) and predate 01281747c (2026-12-03,
+"Prepare activation modules beside tensor DMA": Code is prepared beside the
+tensor upload, and a parked Code keeps its uploaded modules and only rebinds on
+wake, `code.rs park`) and 7ddd3783a (2026-12-04, wake upload copies pipelined,
+state save/restore in 1 GiB COPY chunks). The `activation_stage` lines they
+read were removed in 95782bc2e (2026-12-01), so the table below cannot be
+re-measured stage by stage on current code.
+
+Current code, same kind of wake: `bench-rq1-count-2-modelos` instance 1
+(Qwen3-0.6B re-woken while Qwen3-8B is present), `ROLE_LIFECYCLE park=0
+initial=0`, wall = `end_ns - start_ns`, from `parts.RQ2.park_wake_samples` in
+`results/bench/*.json`: median **317.2 ms**, n=14, 2026-12-05 to 2026-12-17
+(12 jobs on modelos-g485, 2 on modelos-lab), range 295.9-650.8 ms. In every
+sample `copy_ns` (summed copy occupancy, 375-1061 ms) exceeds the wall, so
+the copies run concurrently. The 1.28 s total below used
+`prepare_through_ready_owner_wall`; `ROLE_LIFECYCLE` runs from the owner's
+`Timing::begin` to Ready. Both are owner-side wake walls, but they have not
+been checked to be the same boundary.
+
 | stage | 0.6B | 8B | moves / waits for (code) | floor, weights not in VRAM | what 100 ms needs |
 |---|---|---|---|---|---|
 | prepare | 10.0 ms | 71.8 ms | owner pass: channel, `ram_share`, body admission (`owner/mod.rs:2016` `native_upload_start`) | bookkeeping, ~0 | keep |
@@ -114,5 +133,8 @@ the 244 ms post-fence poll gap removed. 8B p90/p99 (2.8 s / 4.9 s) are dominated
 by admission waits (`ROLE_IMAGE wake_wait`, `ROLE_RAM_REFUSED`), not by bytes.
 
 Unmeasured: 1 GiB hugetlbfs QEMU init (§2.2); a 32 GiB + GPU probe while the
-GPU queue is idle (all VFIO numbers use the USB group); upload with code/state
-overlapped (no code path runs them concurrently today).
+GPU queue is idle (all VFIO numbers use the USB group); upload with state
+overlapped. Code now overlaps the upload (01281747c); state is still started
+after the tensor upload and Code rebind, on purpose (`code.rs bind_model`:
+"Resources follows this tensor upload before initializing or restoring state"),
+and its share of the current 317.2 ms is unmeasured.

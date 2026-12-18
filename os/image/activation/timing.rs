@@ -12,10 +12,15 @@ pub(crate) struct Timing {
     pub(crate) began: u64,
     elapsed: [u64; 4],
     checkpoint: [u64; 4],
+    // Offsets from began: tensor upload fenced, Resources fenced; 0 is unset.
+    marks: [u64; 2],
 }
 impl Timing {
     pub(crate) fn begin(now: u64) -> Self {
-        Self { began: now, elapsed: [0; 4], checkpoint: snapshot() }
+        Self { began: now, elapsed: [0; 4], checkpoint: snapshot(), marks: [0; 2] }
+    }
+    pub(crate) fn mark(&mut self, i: usize, now: u64) {
+        if self.marks[i] == 0 { self.marks[i] = now.saturating_sub(self.began); }
     }
     pub(crate) fn resume(&mut self) { self.checkpoint = snapshot(); }
     pub(crate) fn collect(&mut self) {
@@ -29,6 +34,7 @@ impl Timing {
             (b" start_ns=", self.began), (b" end_ns=", end),
             (b" submit_ns=", self.elapsed[0]), (b" copy_ns=", self.elapsed[1]),
             (b" map_ns=", self.elapsed[2]), (b" fence_ns=", self.elapsed[3]), (b" ready_ns=", ready),
+            (b" uploaded_ns=", self.marks[0]), (b" resourced_ns=", self.marks[1]),
         ]);
     }
 }
