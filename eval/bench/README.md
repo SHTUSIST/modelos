@@ -52,6 +52,16 @@ recorded precision. `rq1-budget.json` carries the plot's selected observations a
 receipt history beside its SVG, PDF and PNG. These commands do not edit the paper
 or launch experiments.
 
+`python3 -m eval.bench.history` reads the same `results/bench/2026*T*Z-*.json`
+records and pairs each TPOT/TTFT p50 with the previous record of the same point
+and runner. `source_changed` comes from
+`git diff --quiet A B -- os models kernel kernels`; a commit absent from the
+checkout counts as changed. `--summary` gives, per point, runner and metric, the
+same-code coefficient of variation over stretches of six or more unchanged-source
+CI runs, and `smallest_change` (four times that spread), the change one run per
+arm can show. `--json` prints JSON lines instead of CSV. The script only reports:
+no verdicts, no exit codes from comparisons, nothing written under `results/`.
+
 | Path | What it holds |
 |---|---|
 | `bench.py` | The runner and the manifest reader |
