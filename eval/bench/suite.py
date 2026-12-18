@@ -230,7 +230,7 @@ def hourly_jobs(batch, jobs, history):
                  ([dict(item, selection=f'flash-sessions-{n}') for n in (1, 2, 4)]
                   if item['names'] == ['agentx-flash-modelos-sessions20'] else [item])]
     revision = subprocess.check_output(['git', '-C', str(ROOT), 'log', '-1', '--format=%H', '--',
-        'os', 'models', 'kernel'], text=True).strip() if part == 'RQ1' else None
+        'os', 'models', 'kernel', 'kernels'], text=True).strip() if part == 'RQ1' else None
     current = {}
     candidates = []
     for item in items:

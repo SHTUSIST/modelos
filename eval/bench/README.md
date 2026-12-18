@@ -85,8 +85,9 @@ Each hourly job retains the 30-minute ceiling, with 1740 seconds of complete
 job caps and the existing cleanup margin. `suite.py` orders missing points
 before completed receipts, core figure points before secondary variants, then
 older attempts before newer ones. RQ1 count-2/count-8 and large-model retests
-also require a successful receipt containing the latest `os`/`models`/`kernel`
-source change; earlier observations retain their original numbers and commits.
+also require a successful receipt containing the latest
+`os`/`models`/`kernel`/`kernels` source change; earlier observations retain
+their original numbers and commits.
 The least recently attempted count can therefore precede a repeatedly failing
 rate point. Fixed-share peers remain separate candidates. The four existing count-8
 kvcached, sleep1/2 and native sLLM controls join count-2 in the same RQ1 queue.
