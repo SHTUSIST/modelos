@@ -853,6 +853,18 @@ def figure_numbers(report, history=()):
             if 'cached_input_tokens' not in metrics:
                 samples('cached_input_tokens', [r.get('cached_input_tokens') for r in breakdown], 'tokens',
                     'Guest committed prefix tokens at the first Request submit; joined by trace_id', row['source'])
+            # Prefix reuse as docs/numbers.md number 8 reports it: cached over prompt tokens.
+            pairs = [(r['cached_input_tokens'], r.get('input_tokens')) for r in observed
+                     if r.get('cached_input_tokens') is not None]
+            if not pairs:
+                pairs = [(r['cached_input_tokens'], requests[(r.get('case_id'), r.get('request_index'))].get('input_tokens'))
+                         for r in breakdown if r.get('cached_input_tokens') is not None]
+            pairs = [(c, t) for c, t in pairs if isinstance(c, int) and isinstance(t, int)
+                     and not isinstance(c, bool) and not isinstance(t, bool) and t > 0]
+            if pairs:
+                scalar('prefix_reuse_share', sum(c for c, _ in pairs)/sum(t for _, t in pairs), 'fraction', len(pairs),
+                       'Sum of cached input tokens over sum of prompt tokens, requests with both observed; '
+                       'independent-request scenes have no cross-turn prefix by construction', source)
             closed = (perf.get('closed') or {}).get('closed_loops', [])
             samples('ttft_ms', [r['client_ttft_s']*1000 for r in closed if r.get('client_ttft_s') is not None],
                 'ms', 'Closed batch send to first token; one observation per batch repeat', row['source'])
