@@ -126,6 +126,19 @@ selection diagnostic, not model arithmetic or another performance setup.
 
 Frozen control audit manifests use `engine: "modelos-control"` with the existing pinned control payload/disk and the same ModelOS corpus/oracle. The default `modelos` engine uses the canonical UEFI/NVMe build.
 
+## Same Image on Linux/CUDA
+
+The same Image on stock Linux/CUDA: `eval/linux_image.py` serves a ModelOS model
+Image on ordinary Linux with the vendor CUDA driver, using the production Rust
+model and composer through the shared library of the `linux-image` example
+(`tools/linux_image.rs`, built via `models/Cargo.toml`). The benchmark suite runs
+it as the RQ5 stock-Linux control (`eval/bench/suite.py`): a guest worker,
+`linux_image.py worker INPUTS OUTPUT`, that reads the Image from `/dev/vda`.
+It needs no GSP-RM client or bare-metal guest, only a Linux machine with a
+CUDA GPU and the Image on a block device. Limits: requests are served one at a
+time (`bounds.max_batch = 1` in `models/src/linux.rs`), and it is a control
+path for comparison, not the ModelOS serving path.
+
 ## Owner control
 
 The same HTTP owner serves management requests; no management worker or service

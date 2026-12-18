@@ -214,6 +214,17 @@ returns 503 until a registered Instance is Ready. See the
 `/generate` API, and [operating tools](tools/README.md) for packing and watchdog
 receipts. Local library checks use `./modelos test unit`.
 
+The same Image on stock Linux/CUDA: `eval/linux_image.py` serves a ModelOS model
+Image on ordinary Linux with the vendor CUDA driver, using the production Rust
+model and composer through the shared library of the `linux-image` example
+(`tools/linux_image.rs`, built via `models/Cargo.toml`). The benchmark suite runs
+it as the RQ5 stock-Linux control (`eval/bench/suite.py`): a guest worker,
+`linux_image.py worker INPUTS OUTPUT`, that reads the Image from `/dev/vda`.
+It needs no GSP-RM client or bare-metal guest, only a Linux machine with a
+CUDA GPU and the Image on a block device. Limits: requests are served one at a
+time (`bounds.max_batch = 1` in `models/src/linux.rs`), and it is a control
+path for comparison, not the ModelOS serving path.
+
 ### Qwen4-35B-A3B Image
 
 Flash-family GGUF models are not packed with `pack_image.py`. Assemble the
