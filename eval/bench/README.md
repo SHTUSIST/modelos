@@ -95,6 +95,14 @@ large-model count the complete 1740-second cap. Small-model windows retain the
 7.6-second arrival prefix (scaled by 0.5/rate), original lengths, SLOs and model
 bindings. `rotating_points` records every original candidate.
 
+A point that has never passed and whose latest attempt on this runner failed
+on a commit with the same `os`/`models`/`kernel`/`kernels` content as HEAD
+(`git diff --quiet`) is an unchanged retry. It orders after never-passed points
+whose source changed and before completed receipts; it is still selected when
+the cap allows, never skipped, and exit status is unchanged. Each planned job
+records this as `unchanged_retry`. Index rows without a runner count for both
+runners; an unknown commit counts as changed.
+
 Hourly RQ4 runs each native W2 coordinate independently of the long W1 sample:
 300 seconds per 27B point and 420 per Flash point, inside the same slot. The
 five original W1 requests keep a separate 1740-second candidate.

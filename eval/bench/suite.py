@@ -26,6 +26,7 @@ from eval.bench.stages import FIELDS as STAGE_FIELDS, SCENES as M1_SCENES, colle
 from tools.paths import paths
 
 PARTS = {"RQ1": 2700, "RQ4": 1500, "RQ2": 900, "RQ3": 900, "RQ5-M1": 900}
+SOURCE = ('os', 'models', 'kernel', 'kernels')
 BATCHES = {"RQ1-small": "RQ1", "RQ1-large": "RQ1", **{p: p for p in PARTS if p != "RQ1"}}
 ONCE = Path(os.environ.get('MODELOS_EVIDENCE', '/workspaces/modelos/evidence'))/'baseline-once'/os.environ.get('MODELOS_BASELINE_CAMPAIGN', 'remaining-20261204')
 
@@ -231,6 +232,14 @@ def hourly_jobs(batch, jobs, history):
                   if item['names'] == ['agentx-flash-modelos-sessions20'] else [item])]
     revision = subprocess.check_output(['git', '-C', str(ROOT), 'log', '-1', '--format=%H', '--',
         'os', 'models', 'kernel'], text=True).strip() if part == 'RQ1' else None
+    head = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+    runner, unchanged = os.environ.get('RUNNER_NAME'), {}
+    def same_source(commit):
+        # git diff --quiet: 0 = same os/models/kernel/kernels content as HEAD, 1 = differs, 128 = unknown commit (changed)
+        if commit not in unchanged:
+            unchanged[commit] = bool(commit) and subprocess.run(['git', '-C', str(ROOT), 'diff', '--quiet',
+                commit, head, '--', *SOURCE], capture_output=True).returncode == 0
+        return unchanged[commit]
     current = {}
     candidates = []
     for item in items:
@@ -274,7 +283,11 @@ def hourly_jobs(batch, jobs, history):
                 core = 0 if 'linux-image' in name else 1 if not item.get('vendor') else 2
             else:
                 core = 0
-            return complete, core, bool(rows), last
+            # A never-passed point whose latest attempt on this runner failed on today's source orders
+            # after points whose source changed; it is still a candidate, never skipped.
+            mine = [r for r in rows if r.get('runner') in (None, runner)]
+            retry = not complete and bool(mine) and not passed(name, mine[-1]) and same_source(mine[-1].get('commit'))
+            return complete, retry, core, bool(rows), last
         if part == 'RQ1' and not item.get('vendor'):
             names = item['names']
             name = min(names, key=priority)
@@ -286,6 +299,7 @@ def hourly_jobs(batch, jobs, history):
         if part == 'RQ5-M1' and item['names'][0].startswith('rq5-') and (not item.get('vendor') or 'linux-image' in item['names'][0]):
             item = dict(item, limit_s=1740)
         order = priority(item.get('selection', item['names'][0]))
+        item = dict(item, unchanged_retry=order[1])
         if not item.get('vendor') or not order[0]:
             candidates.append((order, item))
     selected, deferred, remaining = [], [], 1740
