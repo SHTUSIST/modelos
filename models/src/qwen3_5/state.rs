@@ -10,6 +10,7 @@ use modelos_core::gpu::Result;
 pub struct Layout {
     kv_tokens: u32,
     state_slots: u32,
+    primary_slots: u32,
     requests: u32,
     columns: u32,
     recurrent_slots: u32,
@@ -72,10 +73,14 @@ impl Layout {
         let conv_cell = (channels * (conv_width as u64 - 1)) * 2;
         let recurrent_cell = ((values as u64 * key_dim as u64) * value_dim as u64) * 4;
         let columns = schema.mtp().columns();
+        // Only Request leases (and the reserved MTP slot0) address canonical
+        // recurrent rows. The compiled slots still size the convolution,
+        // history and hidden banks the convolution kernel indexes.
+        let primary = (f.batch + u32::from(columns != 0)).min(slots);
         let recurrent_slots = if columns == 0 {
-            slots
+            primary
         } else {
-            slots + ((columns - 1) * f.batch)
+            primary + ((columns - 1) * f.batch)
         };
         let conv_layer = conv_cell * slots as u64;
         let recurrent_layer = recurrent_cell * recurrent_slots as u64;
@@ -100,6 +105,7 @@ impl Layout {
         Self {
             kv_tokens: tokens,
             state_slots: slots,
+            primary_slots: primary,
             requests: f.batch,
             columns,
             recurrent_slots,
@@ -131,7 +137,8 @@ impl Layout {
         self.hidden_row
     }
     /// Source SG slot0 is legal; original CUDA MTP slot0 is reserved. The
-    /// source's primary capacity and stride stay intact with a one-slot bias.
+    /// source's convolution capacity and row strides stay intact with a
+    /// one-slot bias.
     pub fn canonical_slot(&self, lease: u32) -> u32 {
         lease + u32::from(self.has_mtp())
     }
@@ -139,7 +146,7 @@ impl Layout {
         if column == 0 {
             self.canonical_slot(lease)
         } else {
-            (self.state_slots + ((column - 1) * self.requests)) + lease
+            (self.primary_slots + ((column - 1) * self.requests)) + lease
         }
     }
     pub fn bytes(&self) -> u64 {

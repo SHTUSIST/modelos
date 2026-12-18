@@ -192,8 +192,9 @@ under implementation; Image publication alone establishes none of those.
 
 
 `state::Layout` derives the FP8 K/V planes and fixed convolution/recurrent
-prefix from the same Image schema. All layers and compiled state slots are
-charged through the existing Memory pool. KV growth preserves GDN relative
+prefix from the same Image schema. All layers, the compiled convolution state
+slots and the recurrent rows that Request leases address are charged through
+the existing Memory pool. KV growth preserves GDN relative
 addresses. With MTP, activation charges the fixed candidate state for all
 Request leases and starts positional KV at one prompt Step. The common owner
 grows that pool from pending demand up to the 262,144-token Image ceiling,
