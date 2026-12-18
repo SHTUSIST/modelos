@@ -12,7 +12,7 @@ The decisions that span Instances are compiled into `os/engine`:
 - the admission order (`os/engine/policy/admission.rs:81`);
 - the VRAM and RAM budget (`os/engine/policy/budget.rs:78-242`).
 
-`docs/design-status.md:36` records that these are "not all replaceable through one loaded table".
+`docs/design-status.md:36` records: "not all are replaceable through one loaded table".
 
 This proposal does three things:
 1. It moves those decisions into one owner-level object that the running OS loads, checks and replaces between two engine passes, and it deletes the compiled copies.
