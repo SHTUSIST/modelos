@@ -26,6 +26,7 @@ device. It is the layer under `./modelos bench`, `./modelos perf` and
 | `counters.py`, `health.py`, `boundary.py` | Profile counters, health, and the boundary a number was measured at |
 | `build.py` | Build the artifacts a job needs |
 | `replay/` | Step replay: price a recorded job with no device |
+| `device_counts.py` | Count one Linux-path Image run's device work (kernel launches by shape, COPY bytes, flags, Moves) on a null device, and print the rows two runs differ in; counts only, never time |
 
 A job writes its inputs, its source revision, its raw output and a `done.json`.
 Request phase timing joins the logged final output sequence with the client's
