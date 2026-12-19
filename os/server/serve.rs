@@ -820,6 +820,10 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
                 Err(error) => write!(json, "{{\"accepted\":false,\"error\":{}}}", error as u32),
             }
         }
+        Route::Tuning { instance, write } => {
+            let body = write.then(|| &connection.input[connection.length..connection.length + connection.body]);
+            unsafe { crate::tuning::control(json, instance, body) }
+        }
         Route::PolicyObject { instance } => {
             let body = &connection.input[connection.length..connection.length + connection.body];
             match unsafe { engine::attach_policy(instance, body) } {
@@ -831,9 +835,8 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
         Route::Class { instance, .. } | Route::VramShare { instance, .. } => {
             let applies = if matches!(route, Route::Class { .. }) { "new-channel" } else { "placement" };
             let result: Result<_> = (|| unsafe {
-                let (_, metadata, owner) = engine::owner::registry::entries()
-                    .find(|(info, _, _)| info.id == instance).ok_or(Error::Invalid)?;
-                let channel = owner.ok_or(Error::State)?.engine.channel();
+                let (metadata, owner) = crate::tuning::target(instance)?;
+                let channel = owner.engine.channel();
                 match route {
                     Route::Class { class: Some(class), .. } => metadata.class = class,
                     Route::VramShare { bytes: Some(bytes), .. } => {
@@ -852,13 +855,9 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
         Route::Policy { instance, policy } => {
             let (result, policy, placement) = match unsafe { engine::owner::registry::get(instance) } {
                 Ok(instance) => {
-                    let result = if instance.step_in_flight() { Err(Error::State) } else {
-                        instance.engine.set_placement(policy.placement());
-                        instance.policy = policy;
-                        Ok(())
-                    };
+                    let result = crate::tuning::select(instance, policy, policy.placement());
                     let policy = instance.policy;
-                    (result, policy, policy.placement())
+                    (result, policy, instance.policy_table())
                 }
                 Err(error) => (Err(error), policy, engine::policy::abi::Placement::NONE),
             };

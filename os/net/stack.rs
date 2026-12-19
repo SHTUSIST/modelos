@@ -367,7 +367,7 @@ pub unsafe fn poll(now: u64) -> Result<()> {
     unsafe { device::poll() };
     // Upstream's poll() drains until empty. Use bounded ingress/egress passes
     // so a flood cannot prevent Step progress or HTTP admission in the owner.
-    for _ in 0..32 {
+    for _ in 0..crate::tuning::INGRESS.load(core::sync::atomic::Ordering::Relaxed) {
         if s.iface
             .poll_ingress_single(instant(now), &mut s.nic, &mut s.sockets)
             == smoltcp::iface::PollIngressSingleResult::None
@@ -382,7 +382,7 @@ pub unsafe fn poll(now: u64) -> Result<()> {
     }
     // Upstream emits at most one segment per socket per pass. Drain a bounded
     // Step batch before publishing the NIC ring, including multi-MSS SSE.
-    for _ in 0..32 {
+    for _ in 0..crate::tuning::EGRESS.load(core::sync::atomic::Ordering::Relaxed) {
         if s.iface
             .poll_egress(instant(now), &mut s.nic, &mut s.sockets)
             == smoltcp::iface::PollResult::None

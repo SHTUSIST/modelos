@@ -12,6 +12,10 @@ their original pinned frames; it does not clone resources or limit runtime
 activations to the number of catalogue entries. The first physical agent
 scene on this path is pending; host proofs are not GPU results.
 
+The [tuning endpoint](../server/README.md#joint-runtime-tuning) sets each
+Instance's admission defaults, Step limits and placement in one owner turn.
+Image bounds remain the upper limits when policies change.
+
 ## What it is
 
 `owner_loop::pass_once(&mut Live, now)` is the engine's public running pass.

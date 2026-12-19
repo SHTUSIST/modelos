@@ -75,6 +75,8 @@ pub enum Route {
     /// `GET /modelos/control/stats`: the Instance snapshot every scene
     /// reads before it names an Instance to unload, load or address.
     ControlStats,
+    /// Discover or submit a single tuning patch on the serving owner.
+    Tuning { instance: Option<u64>, write: bool },
     /// Existing Instance lifecycle: command acceptance is not completion.
     Lifecycle(Verb, Name),
     /// Create a new Instance from the first or explicitly selected Image source;
@@ -193,6 +195,10 @@ fn route_of(method: &str, path: &str) -> Option<Route> {
         match (verb, operand) {
             ("native-images", None) => (NativeImages, "GET, HEAD"),
             ("stats", None) => (ControlStats, "GET, HEAD"),
+            ("tuning", id) => (Tuning {
+                instance: match id { Some(id) => Some(instance_id(id)?), None => None },
+                write: method == "POST",
+            }, "GET, HEAD, POST"),
             ("loads", Some(id)) => (LoadOperation(instance_id(id)?), "GET, HEAD"),
             ("state", Some(name)) => (Lifecycle(Verb::State, lifecycle(name)?), "GET, HEAD"),
             ("class" | "vram-share", Some(operand)) => {

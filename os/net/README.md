@@ -16,6 +16,9 @@ build without `nic` has no device: a test defines the `mos_nic_*` calls.
 The serialized owner passes its round time to `stack::poll` to advance TCP
 and send queued bytes; `close` / `abort` release a slot.
 
+The [tuning endpoint](../server/README.md#joint-runtime-tuning) limits
+ingress and egress work independently on the next poll. Both default to 32.
+
 ## Depends on
 
 `os/pci` (BARs and config space), `os/nic` (the device) and `os/memory` (the

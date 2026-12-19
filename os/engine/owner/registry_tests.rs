@@ -441,119 +441,122 @@ fn the_control_port_attaches_a_loaded_object_to_the_instance_it_names() {
 #[test]
 fn workload_class_belongs_to_the_logical_instance_and_survives_owner_passes() {
     use crate::engine::policy::schedule::Class;
+    use crate::server::{serve, stage::{Connection, Phase}};
+    use serde_json::{json, Value};
+    use self::std::format;
     unsafe {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         provision();
         let id = registered();
         assert_eq!(workload_class(id), Ok(Class::Latency));
-        crate::engine::owner::registry::set_workload_class(id, Class::Batch).unwrap();
-        assert_eq!(crate::engine::owner::registry::workload_class(id), Ok(Class::Batch));
-        assert_eq!(
-            get(id).unwrap().engine.channel(),
-            -1,
-            "declaring a class cannot manufacture a bound channel"
-        );
+        set_workload_class(id, Class::Batch).unwrap();
+        assert_eq!(workload_class(id), Ok(Class::Batch));
+        assert_eq!(get(id).unwrap().engine.channel(), -1, "class cannot bind a channel");
         let mut live = crate::engine::Live::new(None);
         live.runlists = crate::gpu::runlist::Runlists::empty();
         crate::engine::pass_once(&mut live, 10).unwrap();
-        assert_eq!(
-            workload_class(id),
-            Ok(Class::Batch),
-            "refreshing live hardware metadata cannot overwrite Instance intent"
-        );
-        // The same management path freezes intent plus the actual queue even
-        // if the send buffer blocks and another owner turn updates the policy.
-        use crate::server::stage::{Connection, Phase};
+        assert_eq!(workload_class(id), Ok(Class::Batch), "live metadata overwrote intent");
+
         let mut p = crate::net::stack::tests::Peer::new(4);
         let (client, index) = p.connect();
-        // The reply `c` earns once the client has read the filler.
-        fn finish(p: &mut crate::net::stack::tests::Peer, client: usize, c: &mut [Connection]) -> std::string::String {
-            let mut out = [0; 512];
+        let mut c = [Connection { used: true, ..Connection::EMPTY }];
+        let mut out = std::vec![0; 4096];
+        let mut request = |verb, path: &str, body: &str, blocked: Option<&dyn Fn()>| -> Value {
+            let wire = format!("{verb} /modelos/control/{path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            p.send(client, wire.as_bytes());
+            for _ in 0..4 {
+                serve::read(&mut c, p.now).unwrap();
+                if serve::body_range(&c[0]).is_some() { break; }
+            }
+            assert!(serve::body_range(&c[0]).is_some(), "{path}");
+            if let Some(update) = blocked {
+                // Freeze the reply, change the intent and only then let the write finish.
+                let filler = p.fill(index, 0);
+                assert_eq!(serve::reply(&mut c, &mut out), Ok(0));
+                assert_eq!(p.received(client).len(), filler);
+                serve::drain(p.now, &mut c, &[], &mut out, |_, _| Ok(()),
+                    |_, _, _, _, _| Ok(None), |_| {}).unwrap();
+                assert!(p.received(client).is_empty(), "the stream stage took the control reply");
+                update();
+            }
             for _ in 0..200 {
-                crate::server::serve::reply(c, &mut out).unwrap();
-                if c[0].phase == Phase::Head {
-                    break;
-                }
+                serve::reply(&mut c, &mut out).unwrap();
+                if c[0].phase == Phase::Head { break; }
                 p.pump();
             }
-            std::string::String::from_utf8(p.received(client)).unwrap()
-        }
-        let mut c = [Connection::EMPTY];
-        c[0].used = true;
-        c[0].phase = Phase::Body;
-        crate::engine::owner::registry::set_vram_share(id, 9 << 30).unwrap();
-        let line = std::format!("POST /modelos/control/class/{id}/batch HTTP/1.1");
-        c[0].route = crate::server::http::route(line.as_bytes());
-        let mut out = [0; 512];
-        let filler = p.fill(index, 0);
-        assert_eq!(
-            crate::server::serve::reply(&mut c, &mut out),
-            Ok(0)
-        );
-        assert_eq!(p.received(client).len(), filler);
-        let mut events_output = std::vec![0; 512];
-        crate::server::serve::drain(
-            p.now, &mut c, &[], &mut events_output, |_, _| Ok(()),
-            |_, _, _, _, _| Ok(None),
-            |_| {},
-        ).unwrap();
-        assert!(p.received(client).is_empty(), "the stream stage must not take the control reply");
-        crate::engine::owner::registry::set_vram_share(id, 8 << 30).unwrap();
-        crate::engine::owner::registry::set_workload_class(id, Class::Latency).unwrap();
-        let text = finish(&mut p, client, &mut c);
-        assert!(text.contains("\"class\":\"batch\""));
-        assert!(text.contains("\"channel\":-1"));
-        assert!(text.contains("\"applies\":\"new-channel\""));
-        assert!(text.contains("\"vram_share\":9663676416"));
-        assert_eq!(crate::engine::owner::registry::vram_share(id), Ok(8 << 30));
-        assert_eq!(
-            workload_class(id),
-            Ok(Class::Latency),
-            "a blocked reply must not apply its old intent again"
-        );
-        c[0] = Connection::EMPTY;
-        c[0].used = true;
-        c[0].phase = Phase::Body;
-        let line = std::format!("GET /modelos/control/class/{id} HTTP/1.1");
-        c[0].route = crate::server::http::route(line.as_bytes());
-        let text = finish(&mut p, client, &mut c);
-        assert!(text.contains("\"class\":\"latency\""));
+            let response = std::string::String::from_utf8(p.received(client)).unwrap();
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        set_vram_share(id, 9 << 30).unwrap();
+        let reply = request("POST", &format!("class/{id}/batch"), "", Some(&|| {
+            set_vram_share(id, 8 << 30).unwrap();
+            set_workload_class(id, Class::Latency).unwrap();
+        }));
+        assert_eq!(reply["class"], "batch");
+        assert_eq!(reply["channel"], -1);
+        assert_eq!(reply["applies"], "new-channel");
+        assert_eq!(reply["vram_share"], 9u64 << 30);
+        assert_eq!(vram_share(id), Ok(8 << 30));
+        assert_eq!(workload_class(id), Ok(Class::Latency), "blocked reply reapplied old intent");
+        let reply = request("GET", &format!("class/{id}"), "", None);
+        assert_eq!(reply["class"], "latency");
         assert_eq!(workload_class(id), Ok(Class::Latency));
-        assert!(text.contains("\"vram_share\":8589934592"));
-        // Share updates freeze the same class/share snapshot across blocked
-        // writes, without applying old control data again on a later pass.
-        c[0] = Connection::EMPTY;
-        c[0].used = true;
-        c[0].phase = Phase::Body;
-        c[0].route = crate::server::http::route(
-            std::format!("POST /modelos/control/vram-share/{id}/2147483648 HTTP/1.1").as_bytes(),
-        );
-        let filler = p.fill(index, 0);
-        assert_eq!(
-            crate::server::serve::reply(&mut c, &mut out),
-            Ok(0)
-        );
-        assert_eq!(p.received(client).len(), filler);
-        assert_eq!(crate::engine::owner::registry::vram_share(id), Ok(2 << 30));
-        crate::engine::owner::registry::set_vram_share(id, 1 << 30).unwrap();
-        let text = finish(&mut p, client, &mut c);
-        assert!(text.contains("\"vram_share\":2147483648"));
-        assert!(text.contains("\"class\":\"latency\""));
-        assert!(text.contains("\"applies\":\"placement\""));
-        assert_eq!(crate::engine::owner::registry::vram_share(id), Ok(1 << 30));
-        for (verb, expected) in [("GET", 1 << 30), ("POST", 0)] {
-            c[0] = Connection::EMPTY;
-            c[0].used = true;
-            c[0].phase = Phase::Body;
-            let suffix = if verb == "POST" { "/0" } else { "" };
-            c[0].route = crate::server::http::route(
-                std::format!("{verb} /modelos/control/vram-share/{id}{suffix} HTTP/1.1").as_bytes(),
-            );
-            let text = finish(&mut p, client, &mut c);
-            assert!(text.contains(&std::format!("\"vram_share\":{expected}")));
-            assert_eq!(crate::engine::owner::registry::vram_share(id), Ok(expected));
+        assert_eq!(reply["vram_share"], 8u64 << 30);
+        let share = format!("vram-share/{id}");
+        let reply = request("POST", &format!("{share}/2147483648"), "", Some(&|| {
+            assert_eq!(vram_share(id), Ok(2 << 30));
+            set_vram_share(id, 1 << 30).unwrap();
+        }));
+        assert_eq!(reply["vram_share"], 2u64 << 30);
+        assert_eq!(reply["class"], "latency");
+        assert_eq!(reply["applies"], "placement");
+        assert_eq!(vram_share(id), Ok(1 << 30));
+        for (verb, suffix, expected) in [("GET", "", 1 << 30), ("POST", "/0", 0)] {
+            let reply = request(verb, &format!("{share}{suffix}"), "", None);
+            assert_eq!(reply["vram_share"], expected);
+            assert_eq!(vram_share(id), Ok(expected));
             assert_eq!(workload_class(id), Ok(Class::Latency));
         }
+
+        let mut tune = |verb, body: &str| request(verb, &format!("tuning/{id}"), body, None);
+        let initial = tune("GET", "");
+        let params = &initial["parameters"];
+        assert_eq!(params["policy"]["choices"], json!({"1":"round-robin","2":"deadline","3":"lru"}));
+        for (key, min, max) in [
+            ("disk.read_lanes", 1, 4), ("net.ingress", 1, 32), ("net.egress", 1, 32),
+            ("prefill_tokens", 1, 16), ("prefill_batch", 1, 257), ("decode_batch", 1, 257),
+            ("policy", 1, 3), ("class", 1, 2), ("vram_share", 0, u64::MAX),
+            ("vram_auto", 0, 1), ("prefix_bytes", 0, u64::MAX),
+            ("deadline_ms", 1, u64::MAX / 1_000_000), ("interval_ms", 1, u64::MAX / 1_000_000),
+            ("ram_keep", 0, 256), ("pcie_num", -1, 256), ("prefill", 0, 1), ("tail_skip", 0, 8),
+        ] {
+            assert_eq!((&params[key]["min"], &params[key]["max"]), (&json!(min), &json!(max)), "{key}");
+            assert!(params[key]["applies"].is_string(), "{key}");
+        }
+        let restore = format!("disk.read_lanes={}&net.ingress={}&vram_auto=1&policy=3",
+            params["disk.read_lanes"]["value"], params["net.ingress"]["value"]);
+        assert_eq!(tune("POST", "policy=1&pcie_num=256")["accepted"], true);
+        assert_eq!(get(id).unwrap().policy_table().pcie_num, 256);
+        assert_eq!(get(id).unwrap().policy, Policy::RoundRobin);
+        let patch = "disk.read_lanes=2&net.ingress=8&policy=2&class=2&vram_share=99&pcie_num=-1&prefill_tokens=8";
+        let applied = tune("POST", patch);
+        assert_eq!(get(id).unwrap().policy_table().pcie_num, -1);
+        let readback = tune("GET", "");
+        assert_eq!(applied["accepted"], true);
+        assert_eq!(applied["parameters"], readback["parameters"]);
+        for (key, value) in [("disk.read_lanes", 2), ("net.ingress", 8), ("policy", 2),
+            ("class", 2), ("vram_share", 99), ("pcie_num", -1), ("prefill_tokens", 8)] {
+            assert_eq!(readback["parameters"][key]["value"], value, "{key}");
+        }
+        assert_eq!(get(id).unwrap().policy, Policy::Deadline);
+        assert_eq!(workload_class(id), Ok(Class::Batch));
+        assert_eq!(explicit_vram_share(id), Ok(Some(99)));
+        for bad in ["prefill_tokens=17", "policy=x", "class=1&class=2", "net.ingress=33", "unknown=1", "disk.read_lanes=0", "vram_auto=1"] {
+            assert_eq!(tune("POST", &format!("vram_share=5&{bad}"))["accepted"], false, "{bad}");
+            assert_eq!(tune("GET", "")["parameters"], readback["parameters"], "{bad}");
+        }
+        assert_eq!(tune("POST", &restore)["placement"]["lru"], 1);
+        assert_eq!(explicit_vram_share(id), Ok(None));
         retire_fixture(id);
         assert_eq!(workload_class(id), Err(Error::Invalid));
         assert_eq!(set_workload_class(id, Class::Latency), Err(Error::Invalid));

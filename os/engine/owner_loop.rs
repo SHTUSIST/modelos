@@ -290,8 +290,8 @@ pub fn admit_with_sampling(
             sharing_scope: 1,
             request,
             output,
-            first_deadline: deadline.unwrap_or(now.saturating_add(1_000_000_000)),
-            token_interval: interval.unwrap_or(50_000_000), sampling,
+            first_deadline: deadline.unwrap_or(now.saturating_add(instance.limits.deadline_ms * 1_000_000)),
+            token_interval: interval.unwrap_or(instance.limits.interval_ms * 1_000_000), sampling,
         },
         prompt,
     )

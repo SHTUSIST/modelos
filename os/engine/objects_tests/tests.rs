@@ -488,6 +488,8 @@ fn a_park_posts_one_placement_and_the_wake_waits_for_its_fence() {
         assert_eq!((c.state(), c.placement_request()), (InstanceState::Retained, None));
         assert_eq!((c.accounting().host, c.accounting().device), (0, 0));
         assert_eq!(c.admit(admission(2, 20), &[3]), Err(Error::State));
+        let placement = crate::policy::abi::Placement { pcie_num: 42, ..Policy::Deadline.placement() };
+        crate::tuning::select(&mut c, Policy::Deadline, placement).unwrap();
         c.prefix_ram_grant = 0;
         let before = c.placement_order();
         c.activate().unwrap();
@@ -498,6 +500,7 @@ fn a_park_posts_one_placement_and_the_wake_waits_for_its_fence() {
         assert_eq!(c.activate(), Err(Error::State));
         let binding = host::binding(c.knobs, false, None);
         c.bind_model_reactivation(binding, wake).ok().unwrap();
+        assert_eq!(c.policy_table(), placement);
         assert_eq!(c.state(), InstanceState::Ready);
         assert_eq!((c.accounting().host, c.accounting().device), (20, 20));
         let h = c.admit(admission(3, 10), &[3, 4]).unwrap();
@@ -679,11 +682,13 @@ fn a_round_publishes_the_join_table_the_object_wrote() {
     // The sample routes nonresident keys to CPU and scans each layer.
     let mut joined = join_instance(Policy::Deadline, 2, 4, &[(0, 1), (1, 3)]);
     assert!(joined.engine.native.as_deref().unwrap().join_policy().is_some(), "the engine owns a bank");
-    let object = Box::new(
-        crate::engine::policy::loaded::Policy::new(crate::engine::policy::loaded::tests::sample())
-            .expect("the built sample loads"),
-    );
-    joined.attach_policy(object).unwrap();
+    let sample = || Box::new(crate::engine::policy::loaded::Policy::new(crate::engine::policy::loaded::tests::sample()).unwrap());
+    let mut limited = instance(Policy::Deadline, 1);
+    limited.attach_policy(sample()).unwrap();
+    limited.limits.step.prefill_tokens = 1;
+    limited.admit(admission(1, 1), &[1, 2]).unwrap();
+    assert_eq!(drive_step(&mut limited, &mut [None; 1]), Ok(0), "the sample must respect the prefill limit");
+    joined.attach_policy(sample()).unwrap();
     joined.admit(admission(1, 1), &[1]).unwrap();
     joined.admit(admission(2, 1), &[2]).unwrap();
     assert!(joined.submit_step(0).unwrap());
@@ -696,17 +701,10 @@ fn a_round_publishes_the_join_table_the_object_wrote() {
         let bank = joined.engine.native.as_deref().unwrap().join_policy().unwrap();
         for layer in 0..2 {
             let table = bank.layer(layer);
-            assert_eq!(
-                table.strategy,
-                crate::model::join::Strategy::Scan,
-                "the object's strategy for layer {layer}"
-            );
+            assert_eq!(table.strategy, crate::model::join::Strategy::Scan, "the object's strategy for layer {layer}");
             for key in 0..4 {
-                let want = if (layer, key) == (0, 1) || (layer, key) == (1, 3) {
-                    crate::model::join::Target::Resident
-                } else {
-                    crate::model::join::Target::Cpu
-                };
+                use crate::model::join::Target::{Resident, Cpu};
+                let want = if matches!((layer, key), (0, 1) | (1, 3)) { Resident } else { Cpu };
                 assert_eq!(table.target(key), want, "layer {layer} key {key}");
             }
             assert_eq!(table.entries(), 4);
@@ -718,8 +716,9 @@ fn a_round_publishes_the_join_table_the_object_wrote() {
     let mut plain = instance(Policy::Deadline, 4);
     plain.admit(Admission { output: 1, ..admission(1, 1) }, &[1]).unwrap();
     assert!(plain.submit_step(0).unwrap());
-    let (before, object) = (plain.policy_table(), crate::engine::policy::loaded::Policy::new(crate::engine::policy::loaded::tests::sample()).unwrap());
-    assert!(plain.attach_policy(Box::new(object)).is_ok_and(|now| !now), "a Step in flight queues the object");
+    let before = plain.policy_table();
+    assert_eq!(crate::tuning::select(&mut plain, Policy::Lru, Policy::Lru.placement()), Err(Error::State));
+    assert!(plain.attach_policy(sample()).is_ok_and(|now| !now), "a Step in flight queues the object");
     assert_eq!(plain.policy_table(), before, "the sealed Step keeps the table it was prepared with");
     plain.engine.planned_slot = Some((Phase::Decode, 0, host::slots().reserve().unwrap()));
     assert!(plain.poll_step(&mut [None; 4], 0).is_ok_and(|events| events == Some(1)) && !plain.step_in_flight() && plain.pending_policy.is_none() && plain.engine.planned_slot.is_none(), "the object installs when the last Step retires, with no later submit");

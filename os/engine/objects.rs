@@ -486,6 +486,10 @@ pub struct Instance<'a> {
     pub(crate) state: InstanceState,
     pub(in crate::engine) placement: Option<crate::step::PlacementRequest>,
     pub(crate) policy: Policy,
+    /// The operator's placement survives a wake. The loaded object's learned
+    /// output belongs to the current binding and stays in the engine.
+    pub(crate) configured_placement: crate::policy::abi::Placement,
+    pub(crate) limits: crate::tuning::Limits,
     /// What the owner has measured of this Instance's Steps. Empty means
     /// nothing is measured yet, so no route is chosen.
     pub(crate) tier: crate::engine::policy::abi::Tier,
@@ -611,6 +615,7 @@ impl<'a> Instance<'a> {
         engine.bind_batch_storage(workspace.posted.as_mut_ptr(), workspace.requests.len());
         engine.set_placement(policy.placement());
         core::ptr::addr_of_mut!((*storage).instance).write(instance);
+        core::ptr::addr_of_mut!((*storage).limits).write(crate::tuning::Limits::new(image.bounds));
         core::ptr::addr_of_mut!((*storage).image).write(image);
         core::ptr::addr_of_mut!((*storage).engine).write(engine);
         // Registration is not readiness. The Instance admits nothing until an
@@ -620,6 +625,7 @@ impl<'a> Instance<'a> {
         core::ptr::addr_of_mut!((*storage).state).write(InstanceState::Activating);
         core::ptr::addr_of_mut!((*storage).placement).write(None);
         core::ptr::addr_of_mut!((*storage).policy).write(policy);
+        core::ptr::addr_of_mut!((*storage).configured_placement).write(policy.placement());
         core::ptr::addr_of_mut!((*storage).tier).write(crate::engine::policy::abi::Tier::default());
         core::ptr::addr_of_mut!((*storage).loaded).write(loaded);
         core::ptr::addr_of_mut!((*storage).policy_inputs).write(Default::default());
@@ -1017,7 +1023,7 @@ impl<'a> Instance<'a> {
     pub(crate) fn restart_placement(&mut self) {
         let _ = self.loaded.restart();
         self.policy_inputs.blocks.clear();
-        self.engine.set_placement(self.policy.placement());
+        self.engine.set_placement(self.configured_placement);
     }
     /// Post the engine's empty-batch placement Step that brings a `Retained` or
     /// `Activating` Instance back into service, invalidating prefix lookups first.
@@ -1426,10 +1432,7 @@ impl<'a> Instance<'a> {
             cursor: self.flight.map_or(self.cursor, |f| (f.first + 1) % self.requests.len()),
             policy: self.policy as u32,
             last_phase: self.flight.map(|f| f.phase).or(self.last_phase).map_or(2, |p| p as u32), mixed: native.mixed(),
-            max_batch: self.image.bounds.max_batch, budget: StepBudget {
-                prefill_tokens: self.image.bounds.prefill_quantum,
-                prefill_batch: self.image.bounds.max_batch, decode_batch: self.image.bounds.max_batch,
-            },
+            max_batch: self.image.bounds.max_batch, budget: self.limits.step,
         };
         self.engine.prepare_step(slot, order, self.batch, &mut self.ready[..n],
             &mut self.loaded, &self.policy_inputs)?;

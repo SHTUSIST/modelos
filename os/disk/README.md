@@ -11,6 +11,10 @@ duplicate its rings, or inherit write/flush authority. Host fixtures check
 the actual copied bytes, completion ownership and uncertain-error retention;
 physical runtime copies still need their first guest qualification.
 
+The [tuning endpoint](../server/README.md#joint-runtime-tuning) caps new
+logical reads per `ReadLanes`. A lower limit counts outstanding tags on all
+lanes until collection. The physical queues and DMA buffers stay in place.
+
 DiskDevice executes the existing Step Move through one Rust BlockQueue.
 Each owner pass posts and drains only the transport's declared command
 capacity, without waiting for DMA. Virtio binds every queue advertised by the negotiated MQ feature. Each

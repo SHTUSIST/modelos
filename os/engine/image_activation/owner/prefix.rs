@@ -68,7 +68,7 @@ impl Owner {
                 let store = instance.engine.prefix.ram_bytes();
                 let room = crate::platform::objects::with_memory(|m| {
                     m.ram_share(id).map_or(0, |_| m.cache_room(id, 0, store))
-                });
+                }).min(instance.limits.prefix_bytes);
                 instance.engine.prefix.share(room);
                 let shed = if store > room {
                     instance.shed_prefix(room)

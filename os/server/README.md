@@ -72,6 +72,62 @@ releases its Request only after its own bytes left. A stream that cannot go on w
 or a frame that cannot be built) is written no more, its Requests are
 cancelled, and its socket is reset once they release.
 
+## Joint runtime tuning
+
+An agent can read the complete numeric settings for one Instance and the
+shared I/O budgets with one GET. Send a subset to the same URL in one POST.
+
+```sh
+url=http://guest:8000/modelos/control/tuning/7
+curl "$url"
+curl --data 'disk.read_lanes=2&net.ingress=8&policy=2&ram_keep=64' "$url"
+```
+
+Use a registered id from `/modelos/control/stats`. Omit `/7` for global
+settings alone. Each entry in `parameters` gives its scope, current value,
+inclusive integer bounds and when consumers read the value. Policy and class
+also list numeric choices. Send literal decimal pairs separated by `&`.
+Use exact integers for byte counts, including the unsigned 64-bit maximum.
+
+The owner validates the whole patch in one turn. Check `accepted` in the
+JSON reply. An unknown, repeated, malformed or out-of-range field rejects
+the entire patch. Changes to Step limits, policy or placement require an
+idle Step boundary. Error 0 means invalid input or an unknown id. Error 2
+means the Instance is unavailable or busy. Read `step_in_flight` and retry
+after the Step retires. A successful write publishes all settings in one
+owner turn. Each consumer picks them up at its own `applies` boundary.
+Existing work keeps its original limits. After a lost response, read back
+the settings before retrying.
+
+- `disk.read_lanes` caps pending logical reads per Image or weight reader.
+  Hardware can supply fewer lanes. `net.ingress` and `net.egress` bound
+  ingress packets and egress passes per TCP poll across all Instances.
+- `policy` selects 1 round-robin, 2 deadline or 3 round-robin with LRU.
+  `class` selects 1 latency or 2 batch for scheduling and new bindings.
+  Existing channels stay bound. `vram_share` sets a byte cap (0 uncapped)
+  and disables automatic assignment. Send `vram_auto=1` alone to return
+  the share to the placement policy. `prefix_bytes` caps prefix cache RAM
+  within the available grant. The default is the largest unsigned 64-bit value.
+- `prefill_tokens` limits prompt tokens per Request per Step. `prefill_batch`
+  and `decode_batch` cap rows by phase within the Image's batch limit.
+  `deadline_ms` and `interval_ms` supply defaults at admission when the
+  Request omits its own deadline or token interval.
+- Flash uses `pcie_num` and `ram_keep` in 256ths. A PCIe value of -1 lets
+  the policy choose. Reducing the RAM share releases surplus keep marks.
+  `prefill` enables the dedicated prompt path. `tail_skip` changes which
+  missed experts contribute in eligible single-request decode windows
+  (0 disables skipping) and can change model output. Other runtimes may
+  ignore these placement fields.
+
+Tuning lasts for the logical Instance or, for global fields, the boot.
+The `parameters` map records the operator's settings. The separate
+`placement` table shows what the engine currently uses, including any
+changes a loaded policy object made in its last round.
+The legacy named policy route still restores that preset's placement defaults.
+Uploading executable policy code, creating an Image and issuing a lifecycle
+command remain separate operations. Build features and Image capacities
+cannot be changed through this endpoint.
+
 ## Depends on
 
 `os::engine` (Instance, `admit_paced`), `os::net` (kernel build only).

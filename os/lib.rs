@@ -44,6 +44,7 @@ pub mod nic;
 pub mod pci;
 pub mod platform;
 pub mod server;
+mod tuning;
 /// A panic in the runtime prints and halts on the booting core. The kernel
 /// envelope supplies the serial writer as a Rust function; this handler
 /// stops with interrupts off. Nothing unwinds, because there is no

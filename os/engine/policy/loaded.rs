@@ -342,11 +342,20 @@ impl Policy {
         if count > ready.len() || !ready[..count].iter().any(|r| r.work.handle.slot == batch.first) {
             return Err(crate::Error::Invalid);
         }
-        for r in &ready[..count] {
+        // An external object may narrow the owner's Step limits or ignore
+        // them (the sample just reverses the queue). Enforce them here too.
+        batch.order.max_batch = batch.order.max_batch.min(order.max_batch);
+        let budget = &mut batch.order.budget;
+        budget.decode_batch = budget.decode_batch.min(order.budget.decode_batch);
+        budget.prefill_batch = budget.prefill_batch.min(order.budget.prefill_batch);
+        for r in &mut ready[..count] {
             let w = work.get_mut(r.work.handle.slot as usize).filter(|w| **w == r.work
                 && r.ready_tokens != 0
                 && r.ready_tokens <= w.count.saturating_sub(w.position).max(1))
                 .ok_or(crate::Error::Invalid)?;
+            if w.position < w.count {
+                r.ready_tokens = r.ready_tokens.min(order.budget.prefill_tokens);
+            }
             w.handle.slot = u32::MAX; // Reject a repeated external row without another table.
         }
         Ok(Some(batch))

@@ -354,6 +354,12 @@ impl ReadLanes {
         offset: u64,
         tag: u32,
     ) -> Result<bool> {
+        // Lowering the limit never withdraws a posted Move. Count even
+        // high-numbered lanes until their completion tags have been collected.
+        let limit = crate::tuning::READ_LANES.load(core::sync::atomic::Ordering::Relaxed);
+        if limit < self.slots.len() && self.slots.iter().filter(|s| s.pending.is_some()).count() >= limit {
+            return Ok(false);
+        }
         let Some(lane) = self.slots.iter().position(|s| s.pending.is_none()) else {
             return Ok(false);
         };
@@ -414,19 +420,13 @@ mod tests {
     impl SourceDisk {
         /// Handoff/admission fixture only: no queue exists that could accept I/O.
         pub(crate) fn without_io_fixture(capacity: u64) -> Self {
-            Self {
-                _extents: None,
-                devices: Vec::new(),
-                _pin: None,
-                capacity,
-            }
+            Self { _extents: None, devices: Vec::new(), _pin: None, capacity }
         }
     }
     /// Delayed, overlapping and failed reads retain their original node ownership.
     #[test]
     fn every_lane_posts_its_read_on_its_own_device() {
-        use crate::engine::{Completion, Posted, Ticket};
-        use crate::memory::{Kind, Tier};
+        use crate::{engine::{Completion, Posted, Ticket}, memory::{Kind, Tier}};
         struct Lane {
             ticket: Option<Ticket>,
             ready: bool,
@@ -461,15 +461,21 @@ mod tests {
             let before = objects::with_memory(|m| m.objects().count());
             let mut reader = WeightReader::new(disk, 1, 3);
             assert_eq!(objects::with_memory(|m| m.objects().count()), before);
-            for tag in 0..3u32 {
-                assert!(reader.read(FileRange { offset: u64::from(tag) * 8192 + 100, bytes: 512 },
-                    &target, 512 + u64::from(tag) * 2048, tag).unwrap());
+            let source = FileRange { offset: 100, bytes: 512 };
+            for tag in 0..3u64 {
+                assert!(reader.read(FileRange { offset: tag * 8192 + 100, ..source }, &target, 512 + tag * 2048, tag as u32).unwrap());
             }
-            assert!(!reader.read(FileRange { offset: 100, bytes: 512 }, &target, 6656, 3).unwrap());
-            let mut lanes: [Lane; 3] = core::array::from_fn(|i| Lane {
+            assert!(!reader.read(source, &target, 6656, 3).unwrap());
+            let capped = |reader: &mut WeightReader, offset, tag| {
+                use {crate::tuning::READ_LANES, core::sync::atomic::Ordering::Relaxed};
+                READ_LANES.store(1, Relaxed);
+                let result = reader.read(source, &target, offset, tag);
+                READ_LANES.store(LANES, Relaxed);
+                result.unwrap()
+            };
+            let [a, b, c]: &mut [Lane; 3] = &mut core::array::from_fn(|i| Lane {
                 ticket: None, ready: false, result: Ok(()), to: ptr::null_mut(), bytes: 0, value: (i + 1) as u8,
             });
-            let [a, b, c] = &mut lanes;
             let task = reader.step.as_mut().unwrap();
             task.poll(&mut [a, b, c]).unwrap();
             assert_eq!((a.ticket.unwrap().op, b.ticket.unwrap().op, c.ticket.unwrap().op), (0, 1, 2));
@@ -482,18 +488,18 @@ mod tests {
             assert_eq!(&bytes[2560..3072], &[2; 512]);
             assert!(bytes[..2560].iter().chain(&bytes[3072..]).all(|&v| v == 0));
             // A free lane cannot snapshot padding over another pending payload.
-            assert!(!reader.read(FileRange { offset: 100, bytes: 512 }, &target, 1024, 3).unwrap());
-            assert!(reader.read(FileRange { offset: 100, bytes: 512 }, &target, 3072, 3).unwrap());
+            assert!(!reader.read(source, &target, 1024, 3).unwrap());
+            assert!(!capped(&mut reader, 3072, 3), "two reads remain in flight");
+            assert!(reader.read(source, &target, 3072, 3).unwrap());
             let task = reader.step.as_mut().unwrap();
-            for _ in 0..2 {
-                task.poll(&mut [a, b, c]).unwrap();
-            }
+            for _ in 0..2 { task.poll(&mut [a, b, c]).unwrap(); }
             assert_eq!(reader.lanes.landed(&task.step), Ok(Some((3, 512))));
             assert_eq!(&bytes[2560..3072], &[2; 512], "padding retains the previous payload");
-            a.ready = true;
-            c.ready = true;
+            (a.ready, c.ready) = (true, true);
             task.poll(&mut [a, b, c]).unwrap();
             assert_eq!(reader.lanes.landed(&task.step), Ok(Some((0, 512))));
+            assert!(!capped(&mut reader, 512, 4), "lane 2 still owns a read even with lane 0 free");
+            let task = reader.step.as_mut().unwrap();
             assert_eq!(reader.lanes.landed(&task.step), Ok(Some((2, 512))));
             assert_eq!((&bytes[512..1024], &bytes[4608..5120]), (&[1; 512][..], &[3; 512][..]));
             assert_eq!(task.busy().copy_ns, 28);
@@ -501,12 +507,10 @@ mod tests {
             assert!(task.retirement().unwrap().succeeded());
             reader.spare = reader.step.take().unwrap().retire().ok().unwrap().1;
             a.result = Err(Error::Engine);
-            assert!(reader.read(FileRange { offset: 100, bytes: 512 }, &target, 512, 4).unwrap());
+            assert!(capped(&mut reader, 512, 4), "the final tag released the lane");
             let task = reader.step.as_mut().unwrap();
             assert_eq!(task.step.id(), 2);
-            for _ in 0..2 {
-                task.poll(&mut [a, b, c]).unwrap();
-            }
+            for _ in 0..2 { task.poll(&mut [a, b, c]).unwrap(); }
             assert_eq!(reader.lanes.landed(&task.step), Err(Error::Engine));
             assert!(reader.lanes.busy(), "uncertain destinations remain retained without a tag");
         }
