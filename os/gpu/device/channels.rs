@@ -111,6 +111,22 @@ impl<'a> Channels<'a> {
         }
         Ok(())
     }
+    /// Every view charges the same counter until poll observes its own
+    /// release. A borrowed compute or COPY view need not be taken back.
+    pub(super) fn drained_put(&self, index: usize, handle: u32) -> gpu::Result<u32> {
+        if index >= self.count { return Err(gpu::Error::Bounds); }
+        // The registry's backing remains pinned; access only the shared
+        // credit and immutable aliases, never a lent channel's pending table.
+        unsafe {
+            let slot = self.slots.add(index);
+            if (*slot).rm_handle != handle { return Err(gpu::Error::Invalid); }
+            if (*slot).share.outstanding != 0 { return Err(gpu::Error::Busy); }
+            let aliases = (*slot).aliases.ok_or(gpu::Error::Missing)?;
+            let put = ptr::read_volatile(aliases.userd.add(0x8c / 4));
+            if put >= aliases.entries { return Err(gpu::Error::Invalid); }
+            Ok(put)
+        }
+    }
     /// Number of actual contexts, not an admission or model count.
     pub fn len(&self) -> usize {
         self.count
@@ -223,10 +239,8 @@ mod tests {
             )
             .unwrap();
             let slots = metadata.pointer().cast::<Slot>();
-            for (at, engine) in [Engine::Compute, Engine::Compute, Engine::Copy, Engine::Copy]
-                .into_iter()
-                .enumerate()
-            {
+            let engines = [Engine::Compute, Engine::Compute, Engine::Copy, Engine::Copy];
+            for (at, engine) in engines.into_iter().enumerate() {
                 let fifo = Box::leak(Box::new([0u64; 4]));
                 let userd = Box::leak(Box::new([0u32; 40]));
                 let doorbell = Box::leak(Box::new([0u32; 40]));
@@ -269,15 +283,7 @@ mod tests {
             }
             let mut channels = Channels {
                 compute: None,
-                runlists: crate::gpu::runlist::Runlists::of(
-                [
-                    crate::gpu::channel::Engine::Compute,
-                    crate::gpu::channel::Engine::Compute,
-                    crate::gpu::channel::Engine::Copy,
-                    crate::gpu::channel::Engine::Copy,
-                ]
-                .into_iter(),
-            ),
+                runlists: crate::gpu::runlist::Runlists::of(engines.into_iter()),
                 metadata,
                 slots,
                 count: 4,
@@ -285,7 +291,7 @@ mod tests {
             };
             use crate::engine::policy::schedule::{Class, Table};
             // Equal-priority bindings use both FIFOs before sharing either one.
-            let b = channels.take_compute_for(Table::DEFAULT.priority(Class::Latency)).unwrap();
+            let mut b = channels.take_compute_for(Table::DEFAULT.priority(Class::Latency)).unwrap();
             let a = channels.take_compute_for(Table::DEFAULT.priority(Class::Latency)).unwrap();
             let latency = channels.take_compute_for(Table::DEFAULT.priority(Class::Latency)).unwrap();
             assert_eq!((a.id, b.id), (0, 1));
@@ -306,6 +312,14 @@ mod tests {
                 (disabled.id, disabled.rm_handle),
                 (batch.id, batch.rm_handle)
             );
+            let mut release = 0;
+            let ticket = crate::resources::Ticket { step: 7, op: 1 };
+            b.channel.post(ticket, 0x4000, 4, &mut release, 9).unwrap();
+            assert_eq!(channels.drained_put(1, 8), Err(gpu::Error::Busy));
+            ptr::write_volatile(&mut release, 9);
+            assert_eq!(b.channel.poll(), Some(ticket));
+            assert_eq!(channels.drained_put(1, 8), Ok(1));
+            assert_eq!(channels.drained_put(1, 7), Err(gpu::Error::Invalid));
             // Further bindings balance both compute contexts without lending COPY.
             let mut many = Vec::new();
             for _ in 0..16 {

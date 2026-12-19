@@ -128,6 +128,11 @@ impl Context {
                     .cast_mut()
                     .add((pa - r.physical.address) as usize))
             };
+            if at.put as usize >= self.fifo_entries()
+                || (at != Cursor::FRESH && (at.release_pa == 0 || at.release_pa & 3 != 0))
+            {
+                return Err(Error::Invalid);
+            }
             let fifo = cpu(self.words[10], 8192)?.cast::<u64>();
             let userd = cpu(self.words[12], PAGE)?.cast::<u32>();
             let bell = doorbell

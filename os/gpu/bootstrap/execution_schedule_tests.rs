@@ -17,28 +17,16 @@ struct Recorder {
 // Host-only emulation: all accepted frames and supplied replies stay owned by
 // this fixture. No method maps, publishes to, or releases a physical device.
 unsafe impl Hardware for Recorder {
-    fn read32(&mut self, _: u64) -> Result<u32> {
-        Ok(0)
-    }
-    fn write32(&mut self, _: u64, _: u32) -> Result<()> {
-        Ok(())
-    }
+    fn read32(&mut self, _: u64) -> Result<u32> { Ok(0) }
+    fn write32(&mut self, _: u64, _: u32) -> Result<()> { Ok(()) }
     fn read(&mut self, _: Space, _: u64, out: &mut [u8]) -> Result<()> {
         out.fill(0);
         Ok(())
     }
-    fn write(&mut self, _: Space, _: u64, _: &[u8]) -> Result<()> {
-        Ok(())
-    }
-    fn flush(&mut self, _: u64, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn pci_write(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn realtime_ns(&mut self) -> Result<u64> {
-        Ok(1)
-    }
+    fn write(&mut self, _: Space, _: u64, _: &[u8]) -> Result<()> { Ok(()) }
+    fn flush(&mut self, _: u64, _: u64) -> Result<()> { Ok(()) }
+    fn pci_write(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<()> { Ok(()) }
+    fn realtime_ns(&mut self) -> Result<u64> { Ok(1) }
     fn gsp_post(&mut self, _: u64, frame: Frame<'_>) -> Result<()> {
         self.posted.push(frame.bytes().to_vec());
         Ok(())
@@ -48,10 +36,7 @@ unsafe impl Hardware for Recorder {
             return Ok(None);
         };
         out[..p.len()].copy_from_slice(&p);
-        Ok(Some(Received {
-            kind,
-            bytes: p.len(),
-        }))
+        Ok(Some(Received { kind, bytes: p.len() }))
     }
 }
 fn booted() -> Booted<'static, Recorder> {
@@ -211,10 +196,25 @@ fn original_handles_and_wire_headers_reach_the_live_queue_once() {
     }
     assert_eq!(b.hardware.posted.len(), 5);
     assert!(b.hardware.replies.is_empty());
+}
+#[test]
+fn resumed_queue_preserves_positions_and_drains_every_control() {
     use crate::{disk::PeerDma, gpu::bootstrap::{ports::{Bar, Clock, Mapped, Pci}, Ram}, memory::{Kind, Location, ObjectMemory, Range, Tier}};
     use std::cell::{RefCell, UnsafeCell};
+    let mut tape = [tape_record(29, &owner_words()), tape_record(31, &words(&[0; 9]))].concat();
+    let mut state = GpuResume { ring: 0x200000, client: 1, subdevice: 3, next_sequence: 700, ..Default::default() };
+    for i in 0..2 {
+        let mut w = [0u64; 36];
+        w[..10].copy_from_slice(&[2, 1, 2, 3, 4, 7 + i as u64, 0xcec0, 29, 0x10000, 65536]);
+        w[27..].copy_from_slice(&[1024, 8192, 0, 4096, 4096, 65536, 65536, 0xcab5, 1]);
+        tape.extend(tape_record(30, &words(&w)));
+        state.groups[i] = 10 + i as u32;
+        state.channels[i] = [7 + i as u32, state.groups[i]];
+        state.modes[i] = [7 + i as u32, 2];
+    }
+    let program = Program::parse(&tape).unwrap();
     let mut memory = ObjectMemory::<8, 16>::new(82);
-    memory.add_range(Tier::Ram, Range { address: b.ring, bytes: crate::gpu::gsp::RING_BYTES as u64 }).unwrap();
+    memory.add_range(Tier::Ram, Range { address: state.ring, bytes: crate::gpu::gsp::RING_BYTES as u64 }).unwrap();
     let id = memory.allocate(Kind::Program, Tier::Ram, crate::gpu::gsp::RING_BYTES as u64, 4096).unwrap();
     let lease = memory.pin(id).unwrap();
     let cells = |n| (0..n / 8).map(|_| UnsafeCell::new(0u64)).collect::<Vec<_>>();
@@ -229,11 +229,58 @@ fn original_handles_and_wire_headers_reach_the_live_queue_once() {
         fn admit(&self, _: u64, _: u64, _: u64) -> Result<()> { Ok(()) }
         fn write(&mut self, _: u64, _: u64, _: u64, _: u64) -> Result<()> { Ok(()) }
     }
-    let (mut clock, mut pci) = (Port, Port);
-    let hardware = unsafe { Mapped::after_resources(&mmio, &bars, &rams, &mut clock, &mut pci) };
-    let mut b = Booted { hardware, program: b.program, preemption: b.preemption, identities: b.identities,
-        scheduling: b.scheduling, posting: b.posting, cache: b.cache, compute: b.compute,
-        tx: b.tx, rx: b.rx, copy: b.copy, ring: b.ring, next_sequence: b.next_sequence };
+    let mut owners = [(); 2].map(|_| (Port, Port, [[0u8; 8192]; 3]));
+    let mut owners = owners.iter_mut();
+    let (clock, pci, [tx, rx, copy]) = owners.next().unwrap();
+    let hardware = unsafe { Mapped::after_resources(&mmio, &bars, &rams, clock, pci) };
+    let mut b = unsafe { Booted::resume(program, hardware, tx, rx, copy, &state) }.unwrap();
+    let reg = |at: usize| unsafe { registers.as_ptr().cast::<u32>().cast_mut().add(at / 4) };
+    use crate::gpu::runlist::Priority::{High, Low};
+    let swapped = b.runlists().with_priority(|at| if at == 0 { High } else { Low });
+    for i in 0..15 {
+        if i == 5 {
+            let saved = b.record((5, 5), &[Cursor::FRESH; 2]).unwrap();
+            assert_eq!((saved.tx, saved.rx, saved.next_sequence), (5, 5, 705));
+            assert_eq!(b.checkpoint(&[Cursor::FRESH]), Err(Error::Invalid));
+            let used = Cursor { put: 1, ..Cursor::FRESH };
+            assert_eq!(b.record((5, 5), &[used; 2]), Err(Error::Invalid));
+            assert_eq!(b.checkpoint(&[Cursor { put: 1024, ..used }; 2]), Err(Error::Invalid));
+            unsafe { reg(0x110c00).write_volatile(4) };
+            assert_eq!(b.begin_handoff(false), Err(Error::Busy));
+            assert!(b.schedule_ready());
+            unsafe { reg(0x110c00).write_volatile(5) };
+            drop(b);
+            let (clock, pci, [tx, rx, copy]) = owners.next().unwrap();
+            let ports = unsafe { Mapped::after_resources(&mmio, &bars, &rams, clock, pci).resume_at(saved.tx, saved.rx) };
+            b = unsafe { Booted::resume(Program::parse(&tape).unwrap(), ports, tx, rx, copy, &saved) }.unwrap();
+        }
+        if i == 10 {
+            assert_eq!(b.checkpoint(&[Cursor::FRESH; 2]).unwrap().tx, 10);
+            b.begin_handoff(false).unwrap();
+            assert!(!b.schedule_ready());
+        }
+        assert_eq!(b.post_schedule(&swapped), Ok(false));
+        assert_eq!(b.begin_handoff(false), Err(Error::Busy));
+        let mut frame = [0; 4096];
+        rams[0].read_bytes(0x2000 + i * 4096, &mut frame).unwrap();
+        let mut payload = Frame::parse(&frame).unwrap().payload().to_vec();
+        assert_eq!(word(&payload, 24), 700 + i as u32);
+        if matches!(i, 2 | 4 | 7 | 9) { assert_eq!(word(&payload, 84), rm::COMPUTE_CTA); }
+        if i == 12 || i == 14 { assert_eq!(word(&payload, 84), rm::COMPUTE_WFI); }
+        put(&mut payload, 16, 0);
+        put(&mut payload, 20, 0);
+        let ack = Frame::encode(0x25, &payload, &mut frame).unwrap();
+        rams[0].write_bytes(0x42000 + i * 4096, ack.bytes()).unwrap();
+        unsafe { reg(0x110c80).write_volatile(i as u32 + 1) };
+        assert_eq!(b.post_schedule(&swapped), Ok(i % 5 == 4));
+    }
+    assert_eq!(unsafe { reg(0x110c84).read_volatile() }, 15);
+    let lists = b.runlists();
+    assert_eq!((lists.get(0).unwrap().priority, lists.get(1).unwrap().priority), (High, Low));
+    b.next_sequence = u32::MAX;
+    assert_eq!(b.peer_fence((0, 4096, true, true)), Err(Error::Bounds));
+    assert!(b.cache.is_none());
+    b.next_sequence = 715;
     let mut memory = bar::memory();
     let mut tables = bar::tables(4 << 20);
     let mut hw = bar::Mmu { ready: true, ..bar::Mmu::default() };
@@ -245,10 +292,11 @@ fn original_handles_and_wire_headers_reach_the_live_queue_once() {
     let ram = Location { tier: Tier::Ram, address: 0x3000 };
     assert_eq!(peer.bus(ram, 4096, true), Ok(0x3000));
     assert_eq!(peer.bus(vram, 4096, true), Ok(0xc000003000));
-    unsafe { std::ptr::write_volatile(registers.as_ptr().cast::<u32>().cast_mut().add(0x110c04 / 4), 0u32.wrapping_sub(63)) };
+    unsafe { reg(0x110c04).write_volatile(15u32.wrapping_sub(63)) };
     assert_eq!(peer.visibility(vram, 4096, true, true), Ok(false));
-    assert_eq!(b.next_sequence(), 705);
-    unsafe { std::ptr::write_volatile(registers.as_ptr().cast::<u32>().cast_mut().add(0x110c04 / 4), 0) };
+    assert_eq!(b.next_sequence(), 715);
+    assert_eq!(b.begin_handoff(false), Err(Error::Busy));
+    unsafe { reg(0x110c04).write_volatile(0) };
     assert_eq!(peer.visibility(vram, 4096, true, true), Ok(false));
     assert_eq!(peer.visibility(vram, 4096, true, false), Ok(false));
     assert!(!b.replace_schedule(&lists).unwrap());
@@ -258,10 +306,8 @@ fn original_handles_and_wire_headers_reach_the_live_queue_once() {
         for (at, value) in [(16, 0), (20, 0), (44, u32::from(failed))] { put(&mut payload, at, value); }
         let mut storage = [0; 8192];
         let frame = Frame::encode(0x25, &payload, &mut storage).unwrap();
-        for (cell, value) in bytes(&ring)[0x42000 + index * 8192..].iter().zip(frame.bytes()) {
-            unsafe { std::ptr::write_volatile(cell.get(), *value) };
-        }
-        unsafe { std::ptr::write_volatile(registers.as_ptr().cast::<u32>().cast_mut().add(0x110c80 / 4), (index as u32 + 1) * 2) };
+        rams[0].write_bytes(0x42000 + 15 * 4096 + index * 8192, frame.bytes()).unwrap();
+        unsafe { reg(0x110c80).write_volatile(15 + (index as u32 + 1) * 2) };
     };
     reply(&b, 0, false);
     assert_eq!(peer.visibility(vram, 4096, true, true), Ok(true));
@@ -277,6 +323,7 @@ fn original_handles_and_wire_headers_reach_the_live_queue_once() {
     assert_eq!(peer.visibility(vram, 4096, false, true), Err(crate::Error::Engine));
     assert_eq!(peer.visibility(vram, 4096, false, true), Err(crate::Error::Engine));
     assert!(b.cache.is_some());
+    assert_eq!(b.begin_handoff(false), Err(Error::Invalid));
 }
 #[test]
 fn disabling_preemption_posts_wfi_and_reports_only_collected_modes() {

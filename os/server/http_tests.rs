@@ -120,6 +120,8 @@ fn policy_class_and_control_routes_parse_their_operands() {
         assert_eq!(http::route(line), Route::Unknown);
     }
     routes(&[("GET /modelos/control/stats HTTP/1.1", Route::ControlStats),
+             ("GET /modelos/control/gpu-handoff HTTP/1.1", Route::GpuHandoff(false)),
+             ("POST /modelos/control/gpu-handoff HTTP/1.1", Route::GpuHandoff(true)),
         ("GET /modelos/control/native-images HTTP/1.1", Route::NativeImages)]);
 }
 

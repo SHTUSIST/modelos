@@ -356,6 +356,19 @@ impl Owner {
         self.resume_wake(wake);
         Ok(())
     }
+    /// Only the serialized service owner may borrow the channels across
+    /// this check. No activation, mapping or copy turn runs until release.
+    pub(in crate::engine) unsafe fn handoff_channels(&mut self) -> Option<&crate::gpu::device::channels::Channels<'static>> {
+        use crate::image::activation::registration::CreationState;
+        if !matches!(self.creation_state(), CreationState::Vacant)
+            || self.startup_failed || self.restore_failed || self.restoring.is_some()
+            || self.pending_room.is_some() || self.copies.clear_lease.is_some()
+            || self.copies.block.is_some() || self.copies.block_request.is_some()
+            || !self.retained_activations.as_ref()?.handoff_idle()
+            || !self.gpu_space.as_mut()?.as_mut().ok()?.handoff_idle()
+        { return None; }
+        self.native_channels.as_ref()?.as_ref().ok()
+    }
     pub(crate) fn creation_state(&self) -> crate::image::activation::registration::CreationState {
         use crate::image::activation::registration::CreationState;
         if !self.native_catalogue_done {

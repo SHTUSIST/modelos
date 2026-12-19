@@ -70,6 +70,8 @@ pub enum Route {
     Health,
     Ready,
     Metrics,
+    /// POST requests a quiescent GPU handoff, GET and HEAD observe it.
+    GpuHandoff(bool),
     /// `GET /modelos/control/native-images`: the catalogue's Image list.
     NativeImages,
     /// `GET /modelos/control/stats`: the Instance snapshot every scene
@@ -191,6 +193,7 @@ fn route_of(method: &str, path: &str) -> Option<Route> {
     let (route, allow) = if let Some(control) = path.strip_prefix("/modelos/control/") {
         let (verb, operand) = control.split_once('/').map_or((control, None), |(v, p)| (v, Some(p)));
         match (verb, operand) {
+            ("gpu-handoff", None) => (GpuHandoff(method == "POST"), "GET, HEAD, POST"),
             ("native-images", None) => (NativeImages, "GET, HEAD"),
             ("stats", None) => (ControlStats, "GET, HEAD"),
             ("loads", Some(id)) => (LoadOperation(instance_id(id)?), "GET, HEAD"),

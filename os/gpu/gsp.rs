@@ -190,6 +190,10 @@ impl<'a, R: Registers> Queue<'a, R> {
             Err(e) => Err((e, ram, registers)),
         }
     }
+    /// The last host positions actually published by this queue.
+    pub(super) fn positions(&self) -> (u32, u32) {
+        (self.tx, self.rx)
+    }
     /// Exact physical ring base in the SAME pinned RAM Object, never a CPU VA.
     pub fn physical(&self) -> u64 {
         self.ram.physical().address + self.offset as u64

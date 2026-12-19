@@ -50,6 +50,9 @@ impl<'a, R: Ram, B: Registers> Mmu<'a, R, B> {
             completed: 0,
         })
     }
+    pub(crate) fn idle(&mut self) -> bool {
+        self.get(INVALIDATE).is_ok_and(|value| value & TRIGGER == 0)
+    }
     fn get(&mut self, at: usize) -> Result<u32, Error> {
         self.bar.read32(at as u64 * 4).map_err(|_| Error::Uncertain)
     }

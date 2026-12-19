@@ -74,6 +74,14 @@ fn idle_reads_keep_buffers_and_a_reset_does_not_delay_another_connection() {
     assert_eq!(read(&mut connections, 13), Ok(1));
     assert_eq!(reply(&mut connections, &mut out), Ok(1));
     assert_eq!((connections[0].unsent.as_ptr(), connections[0].unsent.capacity()), (buffer.1, 512));
+    p.received(client);
+    let mut handoff = crate::engine::boot::Handoff::Idle;
+    for (request, expected) in [("POST /modelos/control/gpu-handoff", "queued"), ("GET /readyz", "503"), ("GET /modelos/control/gpu-handoff", "queued")] {
+        p.send(client, std::format!("{request} HTTP/1.1\r\n\r\n").as_bytes());
+        for _ in 0..8 { if read(&mut connections, 14).unwrap() != 0 { break; } p.pump(); }
+        assert_eq!(reply_with_handoff(&mut connections, &mut out, Some(&mut handoff)), Ok(1), "{request}");
+        assert!(std::str::from_utf8(&p.received(client)).unwrap().contains(expected));
+    }
     p.abort(client);
     let (healthy, index) = p.connect();
     connections[index as usize].used = true;

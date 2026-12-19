@@ -973,9 +973,24 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
 
 /// Frame and send one control or refusal response per connection.
 pub fn reply(connections: &mut [Connection], out: &mut [u8]) -> Result<usize> {
+    reply_with_handoff(connections, out, None)
+}
+
+pub(crate) fn reply_with_handoff(
+    connections: &mut [Connection], out: &mut [u8], mut handoff: Option<&mut crate::engine::boot::Handoff>,
+) -> Result<usize> {
+    use crate::engine::boot::Handoff;
     let mut moved = 0;
     let active = connections.iter().filter(|c| c.used).count();
     for (index, c) in connections.iter_mut().enumerate() {
+        if c.used && c.phase == Phase::Body && c.unsent.is_empty()
+            && c.have >= c.length.saturating_add(c.body)
+            && handoff.as_deref().is_some_and(|h| h.blocks())
+            && !matches!(c.route, http::Route::GpuHandoff(_) | http::Route::Health)
+        {
+            c.phase = Phase::Adopt;
+            c.refusal = Some(Refusal::Unavailable);
+        }
         let control = c.phase == Phase::Body
             && !matches!(c.route, http::Route::Generate(_) | http::Route::OpenAi(_))
             && c.have >= c.length.saturating_add(c.body);
@@ -1015,6 +1030,22 @@ pub fn reply(connections: &mut [Connection], out: &mut [u8]) -> Result<usize> {
                         Refusal::Invalid => (http::BAD_REQUEST, "invalid_request_error", "invalid_request", "Malformed request or unsupported parameters"),
                     };
                     (status, write!(json, "{{\"error\":{{\"message\":\"{message}\",\"type\":\"{kind}\",\"param\":null,\"code\":\"{code}\"}}}}"))
+                }
+                None if matches!(c.route, http::Route::GpuHandoff(_)) => {
+                    let submit = c.route == http::Route::GpuHandoff(true);
+                    let mut status = http::OK;
+                    if submit {
+                        match handoff.as_deref_mut() {
+                            Some(h) if !h.blocks() => *h = Handoff::Requested,
+                            _ => status = http::UNAVAILABLE,
+                        }
+                    }
+                    let state = match handoff.as_deref().copied().unwrap_or(Handoff::Unavailable) {
+                        Handoff::Idle => "idle", Handoff::Requested => "queued", Handoff::Running => "running",
+                        Handoff::Complete => "complete", Handoff::Busy => "busy",
+                        Handoff::Unavailable => "unavailable", Handoff::Failed => "failed",
+                    };
+                    (status, write!(json, "{{\"gpu_handoff\":\"{state}\"}}"))
                 }
                 None if c.route == http::Route::Preflight => (http::NO_CONTENT, Ok(())),
                 None if matches!(c.route, http::Route::MethodNotAllowed(_)) => (http::METHOD_NOT_ALLOWED,

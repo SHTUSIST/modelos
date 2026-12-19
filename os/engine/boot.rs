@@ -6,6 +6,15 @@ use crate::{image, platform::envelope};
 const STAGES: [unsafe fn(&mut Owner); 3] = [Owner::disk, Owner::payloads, Owner::gpu_restore];
 
 
+/// State shared only between the service and its own activation callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handoff { Idle, Requested, Running, Complete, Busy, Unavailable, Failed }
+impl Handoff {
+    pub(crate) fn blocks(self) -> bool {
+        matches!(self, Self::Requested | Self::Running | Self::Failed)
+    }
+}
+
 pub struct Owner {
     disk_startup:
         Option<core::result::Result<crate::disk::nvme_device::Startup, crate::disk::Refusal>>,
@@ -72,6 +81,38 @@ impl Owner {
         let placed = self.images.finish_pass();
         placed || requested || publication || self.progress() != before
     }
+    /// # Safety
+    /// Run between passes with admission and all other device users paused.
+    /// Keep this owner pinned and submissions closed after any polling error.
+    pub(crate) unsafe fn poll_handoff(&mut self, state: &mut Handoff) {
+        use super::objects::InstanceState::{Ready, Drained, Retired, Retained};
+        let Some(Ok(gpu)) = self.restore.as_mut().filter(|_| self.restore_done) else {
+            *state = Handoff::Unavailable;
+            return;
+        };
+        let preemption = self.images.schedule_table.preemption;
+        if *state == Handoff::Requested {
+            *state = Handoff::Busy;
+            if super::owner::registry::entries().any(|(_, _, instance)| instance.is_some_and(|i| {
+                !matches!(i.state(), Ready | Drained | Retired | Retained)
+                    || i.holds_requests() || i.needs_poll() || i.engine.training_active()
+                    || !i.engine.prefix.is_idle()
+                    || i.engine.native.as_ref().is_some_and(|native| !native.is_idle())
+            })) { return; }
+            let Some(channels) = self.images.handoff_channels() else { return };
+            let Ok(saved) = gpu.checkpoint(channels) else { return };
+            if gpu.begin_handoff(channels, &saved, preemption).is_ok() {
+                *state = Handoff::Running;
+            }
+        } else if *state == Handoff::Running {
+            *state = match gpu.poll_with_preemption(preemption) {
+                Ok(false) => Handoff::Running,
+                Ok(true) => Handoff::Complete,
+                Err(_) => Handoff::Failed,
+            };
+        }
+    }
+
     /// Schedule observed from this same completed bootstrap's live replies.
     pub fn runlists(&self) -> Option<crate::gpu::runlist::Runlists> {
         self.restore
@@ -281,6 +322,9 @@ mod progress_tests {
             images: unsafe { super::super::image_activation::owner::Owner::new(core::ptr::null_mut(), &Factory) },
         };
         unsafe {
+            let mut state = Handoff::Requested;
+            owner.poll_handoff(&mut state);
+            assert_eq!(state, Handoff::Unavailable);
             assert!(!owner.poll(true));
             assert_eq!(owner.progress(), 0);
             assert!(owner.poll(false));

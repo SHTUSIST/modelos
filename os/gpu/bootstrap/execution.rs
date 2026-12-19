@@ -591,12 +591,7 @@ impl<'a, H: Hardware> Booted<'a, H> {
     /// replies are in, else the schedule it replaces. None before one.
     fn levels(&self) -> Option<crate::gpu::runlist::Runlists> {
         let posting = self.posting.as_ref()?;
-        let held = posting.settled?;
-        Some(if posting.complete() {
-            posting.plan
-        } else {
-            held
-        })
+        if posting.complete() { Some(posting.plan) } else { posting.settled }
     }
     fn poll_schedule(&mut self) -> Result<bool> {
         let posting = self.posting.as_mut().ok_or(Error::Missing)?;
@@ -632,6 +627,7 @@ impl<'a, H: Hardware> Booted<'a, H> {
     pub(crate) fn peer_fence(&mut self, key: (u64, u32, bool, bool)) -> Result<bool> {
         if self.cache.is_none() {
             if !self.posting.as_ref().is_some_and(|p| p.complete()) { return Ok(false); }
+            self.next_sequence.checked_add(1).ok_or(Error::Bounds)?;
             let handles = self.scheduling.handles();
             unsafe { crate::gpu::rm::control_params(
                 handles.client().ok_or(Error::Missing)?,

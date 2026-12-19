@@ -739,6 +739,11 @@ impl<'a> Space<'a> {
         s.bar_pending = Some(s.bar_tables.as_ref().unwrap().prepare_bar(hw, Tier::Vram, s.owner.vram())?);
         Ok(())
     }
+    /// The owner has stopped mapping work and holds every Space alias.
+    pub(crate) unsafe fn handoff_idle(&mut self) -> bool {
+        let state = &mut *self.state;
+        state.bar_pending.is_none() && state.mmu.as_mut().is_some_and(|mmu| mmu.idle())
+    }
     /// Progress the owner-only BAR1 layout beside the existing activation work.
     /// No CPU address escapes before every new leaf has fenced and read back.
     pub(crate) unsafe fn bar_ready(&mut self) -> memory::Result<bool> {

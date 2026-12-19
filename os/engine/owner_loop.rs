@@ -307,6 +307,7 @@ pub type ActivationTurn = alloc::boxed::Box<
         &crate::engine::policy::schedule::Table,
         Option<crate::gpu::runlist::Runlists>,
         bool,
+        &mut super::boot::Handoff,
     ) -> bool,
 >;
 
@@ -324,6 +325,7 @@ pub struct Live {
     post_cursor: u64,
     schedule: Option<crate::gpu::runlist::Runlists>,
     activation: Option<ActivationTurn>,
+    pub(crate) handoff: super::boot::Handoff,
 }
 
 impl Live {
@@ -334,6 +336,7 @@ impl Live {
             runlists: crate::gpu::runlist::Runlists::empty(),
             schedule_table: crate::engine::policy::schedule::Table::configured(),
             activation,
+            handoff: super::boot::Handoff::Idle,
             candidates: Vec::new(),
             post_cursor: 0,
             schedule: None,
@@ -346,10 +349,14 @@ impl Live {
                 now,
                 &mut self.runlists,
                 &self.schedule_table,
-                if budgets_only { None } else { self.schedule.take() },
+                if budgets_only || self.handoff.blocks() { None } else { self.schedule.take() },
                 budgets_only,
+                &mut self.handoff,
             ),
-            None => false,
+            None => {
+                self.handoff = super::boot::Handoff::Unavailable;
+                false
+            }
         }
     }
     /// The events this pass published, in the order it published them.
@@ -372,6 +379,10 @@ impl Live {
 pub unsafe fn pass_once(live: &mut Live, now: u64) -> core::result::Result<Pass, (crate::Error, Pass)> {
     // Startup and later Image activation share this turn with every Ready
     // Instance. Never interpret activation progress as a model event.
+    if live.handoff.blocks() {
+        if live.handoff != super::boot::Handoff::Failed { live.activation_turn(now, false); }
+        return Ok(Pass::default());
+    }
     let activation = live.activation_turn(now, false);
     live.candidates.extend(crate::engine::owner::registry::entries().filter_map(|(info, metadata, instance)| {
         let instance = instance?;

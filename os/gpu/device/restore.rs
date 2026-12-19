@@ -8,7 +8,7 @@ use crate::{
     engine::{Node, Op, Status, Step},
     gpu::{
         bootstrap::{
-            execution::{Booted, Executor},
+            execution::{Booted, Cursor, Executor, GpuResume},
             ports::Mapped,
         },
     },
@@ -18,6 +18,11 @@ use crate::{
 };
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::cell::RefCell;
+/// A local handoff borrows the retained registry's release proof. It cannot
+/// be passed to Booted::resume or used to construct a fresh channel owner.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Checkpoint(GpuResume);
+
 /// The actual original bootstrap activation. Partial construction, failed
 /// post/poll and cancellation never release Claim, RAM, GSP or scratch owners.
 #[must_use = "Retain every original bootstrap owner through actual drain/reset"]
@@ -104,6 +109,37 @@ impl<'a, S: BlockQueue> Restore<'a, S> {
             &[],
         ), (), None));
         Ok(())
+    }
+    /// Record a drained owner between passes. This in-guest checkpoint
+    /// borrows proof from the retained channel registry: no release address
+    /// is exported, since a collected Op may have already recycled its word.
+    /// Keep the same registry and all mappings through begin_handoff.
+    pub fn checkpoint(&self, channels: &super::channels::Channels<'a>) -> crate::gpu::Result<Checkpoint> {
+        use crate::gpu::{Error, runlist::Runlists};
+        let booted = self.booted().ok_or(Error::Busy)?;
+        let count = booted.contexts().len();
+        if count != channels.len() || count > Runlists::MAX { return Err(Error::Invalid); }
+        let mut cursors = [Cursor::FRESH; Runlists::MAX];
+        for (at, context) in booted.contexts().iter().enumerate() {
+            cursors[at].put = channels.drained_put(at, context.channel())?;
+        }
+        booted.checkpoint(&cursors[..count]).map(Checkpoint)
+    }
+    /// Transfer scheduling to a new owner on this live GPU. No controls
+    /// have been posted on refusal. After acceptance keep submissions
+    /// stopped and advance poll_with_preemption until the last reply.
+    /// # Safety
+    /// The caller owns this Restore and its exact Channels between passes.
+    /// Quiesce all users (including MMU, fault and peer work) for the
+    /// transition. Keep leases and mappings even after a post/poll failure.
+    pub unsafe fn begin_handoff(
+        &mut self,
+        channels: &super::channels::Channels<'a>,
+        checkpoint: &Checkpoint,
+        preemption: bool,
+    ) -> crate::gpu::Result<()> {
+        if self.checkpoint(channels)? != *checkpoint { return Err(crate::gpu::Error::Invalid); }
+        self.booted.as_mut().unwrap().begin_handoff(preemption)
     }
     /// Initial schedule policy only; a published schedule is never replaced.
     pub fn poll_with_preemption(&mut self, preemption: bool) -> Result<bool> {

@@ -160,7 +160,9 @@ fn activation_uses_the_model_owner_pass_and_preserves_its_ready_instances() {
             .into_iter(),
         )
         .with_preemption(|_| Some(crate::gpu::runlist::Preemption::Fence));
-        let mut live = crate::engine::Live::new(Some(Box::new(move |now, runlists, schedule, _, budgets_only| {
+        let mut live = crate::engine::Live::new(Some(Box::new(move |now, runlists, schedule, _, budgets_only, handoff| {
+            use crate::engine::boot::Handoff;
+            if handoff.blocks() { *handoff = Handoff::Running; return false; }
             if budgets_only { published.borrow_mut().push(now); return false; }
             assert_eq!(schedule.priority, now == 10 && !cfg!(feature = "no-runlist-priority"));
             assert_eq!(schedule.preemption, now == 10 && !cfg!(feature = "no-compute-preemption"));
@@ -192,6 +194,9 @@ fn activation_uses_the_model_owner_pass_and_preserves_its_ready_instances() {
         assert!(budgets.borrow().is_empty());
         assert!(!live.activation_turn(30, true));
         assert_eq!(&*budgets.borrow(), &[30]);
+        live.handoff = crate::engine::boot::Handoff::Requested;
+        assert_eq!(crate::engine::pass_once(&mut live, 40).unwrap().posted, 0);
+        assert_eq!(live.handoff, crate::engine::boot::Handoff::Running);
         assert_eq!(&*turns.borrow(), &[10, 20]);
         assert_eq!(get(id).unwrap().state(), InstanceState::Ready);
         retire_fixture(id);

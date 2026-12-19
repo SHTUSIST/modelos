@@ -14,7 +14,7 @@ pub(crate) struct Copies {
     pub(crate) pool: Box<Pool<'static>>,
     pending: Vec<Taken<'static>>,
     clear: Option<Box<Clear>>,
-    clear_lease: Option<Lease<'static>>,
+    pub(super) clear_lease: Option<Lease<'static>>,
     pub(super) block: Option<Box<crate::gpu::device::kv_move::BlockMove>>,
     pub(super) block_request: Option<u64>,
     block_at: u64,

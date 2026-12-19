@@ -126,40 +126,32 @@ fn same_memory_pins_reach_existing_channel_and_device_with_original_ce_packet() 
     let mut pending = vec![Pending::FREE; 1023];
     pending[0].ticket = Ticket { step: 55, op: 0 };
     let mut bell = vec![0u32; 16384];
-    let doorbell =
-        unsafe { Bar::after_mapping(context.doorbell().address, std::slice::from_raw_parts(bell.as_mut_ptr().cast::<UnsafeCell<u8>>(), bell.len() * 4)) };
+    let bell_bytes = unsafe { std::slice::from_raw_parts(bell.as_mut_ptr().cast::<UnsafeCell<u8>>(), bell.len() * 4) };
+    let doorbell = unsafe { Bar::after_mapping(context.doorbell().address, bell_bytes) };
     let table = (&pending_lease, pending.as_mut_slice());
     let ram = [
         arena_ram,
         error_ram,
     ];
-    let userd = unsafe {
-        arena_bytes
-            .as_ptr()
-            .cast::<u8>()
-            .add(8192)
-            .cast::<u32>()
-            .cast_mut()
-    };
+    let base = arena_bytes.as_ptr().cast::<u8>().cast_mut();
+    let userd = unsafe { base.add(8192).cast::<u32>() };
+    let release = unsafe { &*base.add(16384).cast::<UnsafeCell<u32>>() };
+    let push = unsafe { base.add(12288).cast::<u32>() };
     unsafe { std::ptr::write_volatile(userd.add(35), 1) };
     let (error_code, doorbell, table) = unsafe { context.inherit(&ram, doorbell, table, Cursor::FRESH) }
         .err()
         .unwrap();
     assert_eq!(error_code, modelos_core::gpu::Error::Busy);
     assert_eq!(table.1[0].ticket, Ticket { step: 55, op: 0 });
+    let cursor = Cursor { put: 1, release_pa: physical + 16384, release_value: 17 };
+    let (err, doorbell, table) = unsafe { context.inherit(&ram, doorbell, table, cursor) }.err().unwrap();
+    assert_eq!(err, modelos_core::gpu::Error::Busy);
     unsafe { std::ptr::write_volatile(userd.add(35), 0) };
     let channel = unsafe { context.inherit(&ram, doorbell, table, Cursor::FRESH) }
         .ok()
         .unwrap();
     assert_eq!(channel.depth(), 1023);
     assert_eq!(channel.engine(), Engine::Copy);
-    let release = unsafe {
-        &*arena_bytes
-            .as_ptr()
-            .cast::<u8>()
-            .add(16384)
-            .cast::<UnsafeCell<u32>>()
-    };
     let mut packet = [0u32; 17];
     modelos_core::gpu::dma::encode_batch(
         [modelos_core::gpu::dma::DmaCopy {
@@ -173,37 +165,18 @@ fn same_memory_pins_reach_existing_channel_and_device_with_original_ce_packet() 
         &mut packet,
     );
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            packet.as_ptr(),
-            arena_bytes
-                .as_ptr()
-                .cast::<u8>()
-                .add(12288)
-                .cast::<u32>()
-                .cast_mut(),
-            packet.len(),
-        );
+        std::ptr::copy_nonoverlapping(packet.as_ptr(), push, packet.len());
     }
     let mappings = [&arena_map];
     let submission = unsafe {
         Submission::new(
             modelos_core::memory::state::transfer::MappedRange::new(&arena_map, 12288, (packet.len() as u64) * 4),
-            release,
-            17,
-            &mappings,
+            release, 17, &mappings,
         )
     };
     let mut device = GpuDevice::new(channel);
     device.prepare(submission);
-    let mut step = Step::new(
-        7,
-        &[Node {
-            device: 0,
-            op: Op::Gpu,
-            after: 0,
-        }],
-        &[],
-    );
+    let mut step = Step::new(7, &[Node { device: 0, op: Op::Gpu, after: 0 }], &[]);
     assert_eq!(step.post_ready(&mut [&mut device]), Ok(1));
     assert_eq!(device.poll(), Ok(None));
     assert_eq!(owner.memory.free(arena), Err(memory::Error::Busy));
@@ -214,44 +187,27 @@ fn same_memory_pins_reach_existing_channel_and_device_with_original_ce_packet() 
     let channel = device.into_channel().ok().unwrap();
     assert_eq!(channel.put(), 1);
     assert_eq!(channel.count(), 0);
+    drop(channel);
+    let table = (&pending_lease, pending.as_mut_slice());
+    let doorbell = unsafe { Bar::after_mapping(context.doorbell().address, bell_bytes) };
+    let channel = unsafe { context.inherit(&ram, doorbell, table, cursor) }.ok().unwrap();
     // Reuse the same actual retained Mapping, FIFO and release pin for the
     // original HOST-only counter clear. Only the final release completes it.
     let clear =
         modelos_core::gpu::access::clear_program(context.arena().address + 16384, 23);
     unsafe {
         std::ptr::write_volatile(release.get(), 0);
-        std::ptr::copy_nonoverlapping(
-            clear.as_ptr(),
-            arena_bytes
-                .as_ptr()
-                .cast::<u8>()
-                .add(12288)
-                .cast::<u32>()
-                .cast_mut(),
-            clear.len(),
-        );
+        std::ptr::copy_nonoverlapping(clear.as_ptr(), push, clear.len());
     }
     let mut clear_device = GpuDevice::new(channel);
-    clear_device
-        .prepare(
-            unsafe {
-                Submission::new(
-                    modelos_core::memory::state::transfer::MappedRange::new(&arena_map, 12288, (clear.len() as u64) * 4),
-                    release,
-                    23,
-                    &mappings,
-                )
-            },
-        );
-    let mut clear_step = Step::new(
-        8,
-        &[Node {
-            device: 0,
-            op: Op::Gpu,
-            after: 0,
-        }],
-        &[],
-    );
+    let publish = || unsafe {
+        Submission::new(
+            modelos_core::memory::state::transfer::MappedRange::new(&arena_map, 12288, (clear.len() as u64) * 4),
+            release, 23, &mappings,
+        )
+    };
+    clear_device.prepare(publish());
+    let mut clear_step = Step::new(8, &[Node { device: 0, op: Op::Gpu, after: 0 }], &[]);
     assert_eq!(clear_step.post_ready(&mut [&mut clear_device]), Ok(1));
     assert_eq!(clear_device.poll(), Ok(None));
     assert_eq!(owner.memory.free(arena), Err(memory::Error::Busy));
@@ -290,14 +246,6 @@ fn same_memory_pins_reach_existing_channel_and_device_with_original_ce_packet() 
     }
     .unwrap();
     let mut model = GpuDevice::new(compute);
-    let publish = || unsafe {
-        Submission::new(
-            modelos_core::memory::state::transfer::MappedRange::new(&arena_map, 12288, (clear.len() as u64) * 4),
-            release,
-            23,
-            &mappings,
-        )
-    };
     model.prepare(publish());
     let mut copy = copy;
     unsafe { std::ptr::write_volatile(release.get(), 0) };
@@ -327,26 +275,11 @@ fn same_memory_pins_reach_existing_channel_and_device_with_original_ce_packet() 
     // With no owner-prepared submission, posting after the loan writes no
     // FIFO/USERD/doorbell entry.
     let ticket = modelos_core::step::Ticket { step: 9, op: 0 };
-    assert_eq!(
-        model.post(
-            ticket,
-            &Op::Gpu,
-            &[]
-        ),
-        Err(modelos_core::Error::Invalid)
-    );
+    assert_eq!(model.post(ticket, &Op::Gpu, &[]), Err(modelos_core::Error::Invalid));
     assert_eq!(model.channel().put(), 3);
     model.prepare(publish());
     unsafe { std::ptr::write_volatile(release.get(), 0) };
-    let mut loan_step = Step::new(
-        9,
-        &[Node {
-            device: 0,
-            op: Op::Gpu,
-            after: 0,
-        }],
-        &[],
-    );
+    let mut loan_step = Step::new(9, &[Node { device: 0, op: Op::Gpu, after: 0 }], &[]);
     assert_eq!(loan_step.post_ready(&mut [&mut model]), Ok(1));
     assert_eq!(model.poll(), Ok(None));
     loan_step.cancel();

@@ -30,16 +30,65 @@ only PDBs matching the private root acquire TEX/GCC replay bits, with actual
 write/flush/readback before fault attribution. This includes both priority
 channels and matching subcontexts; it preserves the existing root and format.
 
-`Booted::record` copies what a completed bootstrap established into the
-fixed-width `GpuResume`: the GSP ring and its host cursors, the next RM
-sequence, RM handles, acknowledged allocations, preemption modes, compute
-geometry and one `Cursor` per context. `Booted::resume` rebuilds `Booted`
-from it without executing the tape. `Mapped::resume_at` binds the queue at
-the recorded cursors, and the first `post_schedule` posts the whole control
-set again at the recorded sequence. `Context::inherit` takes `Cursor::FRESH`
-after bootstrap; a resumed context continues at its recorded put once the
-release word of the Op before it holds its value. Whether GSP-RM accepts
-controls from a resumed owner is measured only on the GPU.
+### Hand off a live GPU within the same guest
+
+The serialized owner can replace its scheduling policy without a PCI probe,
+GPU reset or bootstrap replay. The owner keeps the original `Restore`, channel
+registry, MMU and all their mappings. This operation is opt-in. Ordinary boot
+and incremental `replace_schedule` calls do not request a handoff.
+
+The serving loop accepts `POST /modelos/control/gpu-handoff` with an empty
+body. Stop sending work first. A response of `{"gpu_handoff":"queued"}`
+means the owner will check for idle channels and device users between passes.
+Read `GET /modelos/control/gpu-handoff` until `complete`, `busy`, `unavailable`
+or `failed`. Only one request can run at a time. This rebinds the GSP queue
+and republishes the current compute priorities with the owner's preemption
+policy. It does not replace the guest or load new code.
+
+While queued or running, the service pauses admission and model work.
+Health and handoff status remain available. New model requests and duplicate
+handoff submissions receive HTTP 503. A refusal before publication returns
+`busy` or `unavailable` and ordinary passes resume. If a control fails after
+acceptance, `failed` keeps admission closed and resources pinned for recovery.
+A pending reply keeps the state at `running`.
+
+The service uses this sequence on the serialized owner.
+
+1. Stop admitting new work. Drain the users of the GPU, including MMU and
+   fault handling, COPY, transfers and peer I/O. Between passes call
+   `let saved = restore.checkpoint(&channels)?;`. Every channel view must have
+   collected its own releases. A pending schedule replacement or cache flush
+   also returns `Busy`; advance the original operation and retry.
+2. While submissions remain stopped, call
+   `unsafe { restore.begin_handoff(&channels, &saved, preemption)?; }`.
+   The owner compares the checkpoint with current channel positions and
+   bootstrap facts, prepares the complete schedule and checks the live GSP
+   ring registers against its owned cursors. A refusal leaves the original
+   queue and schedule in place. Success binds the same ring in place and
+   holds the new schedule, without sending a control yet.
+3. On each subsequent owner pass call
+   `restore.poll_with_preemption(preemption)?`. A false result means the
+   handoff still owns the queue. Resume normal submissions only after true.
+   The first post uses the saved next sequence. A failed post or reply
+   retains the resources for recovery. Do not start a second handoff or
+   assume that an accepted control can be undone.
+
+An opaque `Checkpoint` retains the ring address and positions, RM handles, channel
+allocations, compute geometry and acknowledged modes in `GpuResume`. The
+in-guest path keeps the same channel views and uses their outstanding counts
+as the release proof. Checkpoint cursors omit release addresses because
+drivers can recycle a release word immediately after collection.
+
+The separate low-level `Booted::record` and unsafe `Booted::resume` interfaces
+support a caller that can preserve every required mapping and final release
+word. Bind fresh ports with `Mapped::resume_at` before resuming. Rebuilding
+a used channel with `Context::inherit` requires its saved USERD put and a
+matching aligned release word, including when the put wrapped to zero.
+`Cursor::FRESH` is reserved for a never-used channel. An in-guest checkpoint
+alone cannot rebuild the registry in another image.
+
+The host tests simulate BAR registers and DMA. Firmware acceptance on a
+physical GPU and replacement of the guest image require separate validation.
 
 Depends on the original Memory Object pins and coherent RAM aliases, actual
 PCI/BAR claims, wall-clock and exact-width PCI ports, the sole GSP Queue, the

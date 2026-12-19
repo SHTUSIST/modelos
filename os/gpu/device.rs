@@ -215,7 +215,7 @@ unsafe impl Pci for Configuration<'_> {
 
 mod restore;
 /// Actual system/PCI/RTC bootstrap resource producer over the existing Step.
-pub use restore::Restore;
+pub use restore::{Checkpoint, Restore};
 
 pub mod events;
 /// `Op::Move` on a channel's copy engine, over the owner's COPY operands.

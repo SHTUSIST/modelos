@@ -337,7 +337,8 @@ fn serve(live: &mut Live, now: u64) -> bool {
     moved += crate::server::serve::cancel_gone(connections, |instance, session| unsafe {
         crate::engine::owner::registry::get(instance)?.cancel_session(session)
     });
-    moved += crate::server::serve::reply(connections, output).unwrap_or(0);
+    moved += crate::server::serve::reply_with_handoff(connections, output, Some(&mut live.engine.handoff)).unwrap_or(0);
+    if live.engine.handoff.blocks() { return moved != 0; }
     // A growth nothing could make room for ends its largest waiting request.
     moved += end_refused(connections);
     // The SLO table's rows: every complete body whose Instance is resident or parked.

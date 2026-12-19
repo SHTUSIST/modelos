@@ -199,23 +199,30 @@ impl<'a> Mapped<'a> {
             .find(|b| b.physical.contains(a, n))
             .ok_or(Error::Missing)
     }
+    pub(super) fn positions(&self, address: u64) -> Result<(u32, u32)> {
+        let queue = self.queue.as_ref().ok_or(Error::Missing)?;
+        if queue.physical() != address { return Err(Error::Invalid); }
+        Ok(queue.positions())
+    }
+    /// Stage a fresh binding using the live queue's own cursors. No writes
+    /// or ownership changes until all four registers have been checked.
+    pub(super) fn rebind(&mut self, address: u64) -> Result<()> {
+        let (tx, rx) = self.positions(address)?;
+        let queue = self.bind(address, tx, rx)?;
+        self.queue = Some(queue);
+        Ok(())
+    }
+    fn bind(&self, address: u64, tx: u32, rx: u32) -> Result<Queue<'a, Shared<'a>>> {
+        let ram = self.ram(address, crate::gpu::gsp::RING_BYTES as u64)?;
+        let offset = (address - ram.physical().address) as usize;
+        // The one serialized port retains this pin. Binding reads MMIO
+        // only, so a failed attempt leaves its previous queue usable.
+        unsafe { Queue::after_ring_init(Ram { ..*ram }, Shared(self.bar), offset, tx, rx) }
+            .map_err(|(e, _, _)| e)
+    }
     fn queue(&mut self, address: u64) -> Result<&mut Queue<'a, Shared<'a>>> {
         if self.queue.is_none() {
-            let ram = self
-                .ram
-                .iter()
-                .find(|r| r.physical().contains(address, crate::gpu::gsp::RING_BYTES as u64))
-                .ok_or(Error::Missing)?;
-            let offset = (address - ram.physical().address) as usize;
-            // The original tape has initialized the complete ring and published
-            // its base before the first actual TX/RX. Check the actual live host
-            // cursors are still the ones bound here (zero after the tape, or a
-            // predecessor's); a used ring is never silently reset.
-            let (tx, rx) = self.at;
-            let queue =
-                unsafe { Queue::after_ring_init(Ram { ..*ram }, Shared(self.bar), offset, tx, rx) }
-                    .map_err(|(e, _, _)| e)?;
-            self.queue = Some(queue);
+            self.queue = Some(self.bind(address, self.at.0, self.at.1)?);
         }
         let q = self.queue.as_mut().unwrap();
         if q.physical() != address {

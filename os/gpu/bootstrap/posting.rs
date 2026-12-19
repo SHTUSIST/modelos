@@ -37,6 +37,7 @@ impl Posting {
             }
         }
         let (controls, count) = lists.controls(channel);
+        sequence.checked_add(count as u32).ok_or(Error::Bounds)?;
         let mut posting = Self {
             frames: [[0; 128]; Runlists::MAX],
             lengths: [0; Runlists::MAX],

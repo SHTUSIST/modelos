@@ -727,6 +727,12 @@ pub struct Retained {
     faults: alloc::collections::VecDeque<(crate::gpu::fault::Fault, crate::gpu::fault::Binding)>,
 }
 impl Retained {
+    pub(super) fn handoff_idle(&self) -> bool {
+        self.faults.is_empty() && self.slots.iter().all(|r| {
+            r.down.is_none() && r.operation.is_none() && !r.growing
+                && r.shrinking.is_none() && r.suspended.is_none()
+        })
+    }
     /// # Safety
     /// The serialized owner; every handle points into its own pinned frame.
     pub unsafe fn new(catalogue: &BootCatalogue<'_>) -> Result<Self> {
