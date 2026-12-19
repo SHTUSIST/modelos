@@ -207,10 +207,16 @@ pub unsafe fn attach_policy(
     instance: u64,
     bytes: &[u8],
 ) -> crate::Result<(u64, u32, crate::engine::policy::abi::Placement, bool)> {
-    let object = alloc::boxed::Box::new(crate::engine::policy::loaded::Policy::new(bytes)?);
+    let live = registry::get(instance)?;
+    let object = match crate::engine::policy::loaded::Policy::new(bytes) {
+        Ok(policy) => alloc::boxed::Box::new(policy),
+        Err(error) => {
+            live.updates.rejected()?;
+            return Err(error);
+        }
+    };
     let size = object.bytes() as u64;
     let version = object.version();
-    let live = registry::get(instance)?;
     let installed = live.attach_policy(object)?;
     Ok((size, version, live.policy_table(), installed))
 }

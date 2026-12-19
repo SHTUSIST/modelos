@@ -196,6 +196,7 @@ pub const DEFAULT: &[u8] = include_bytes!(env!("MODELOS_DEFAULT_POLICY"));
 /// Only the hook's changed entries and decay publish after a successful call.
 pub struct Policy {
     object: Loaded,
+    pub(crate) knobs: super::knobs::Knobs,
     /// The object's bytes, to map it again when a new model binds.
     image: Box<[u8]>,
     swaps: Box<abi::Swaps>,
@@ -209,12 +210,14 @@ impl Policy {
     /// Load an object for an Instance.
     pub fn new(bytes: &[u8]) -> crate::Result<Self> {
         let object = Loaded::new(bytes)?;
+        let knobs = unsafe { super::knobs::Knobs::load(&object._object)? };
         let image = bytes.into();
         let swaps = Box::<abi::Swaps>::new_zeroed();
         let join = Box::<abi::Join>::new_zeroed();
         // Both are plain data, so all-zero is the empty table.
         Ok(Self {
             object,
+            knobs,
             image,
             swaps: unsafe { swaps.assume_init() },
             join: unsafe { join.assume_init() },
@@ -231,14 +234,48 @@ impl Policy {
     /// A newly bound model counts from zero, so the object starts over: a
     /// fresh mapping of the same bytes, with nothing it learned.
     pub(crate) fn restart(&mut self) -> crate::Result<()> {
-        self.object = Loaded::new(&self.image)?;
+        let object = Loaded::new(&self.image)?;
+        let mut knobs = unsafe { super::knobs::Knobs::load(&object._object)? };
+        knobs.copy_from(&self.knobs)?;
+        self.knobs = knobs;
+        self.object = object;
         Ok(())
     }
+    fn region(&self) -> crate::Result<Option<abi::StateRegion>> {
+        let map = &self.object._object;
+        // As with mos_policy, a trusted provider supplies the declared function ABI.
+        let Some(export) = (unsafe { map.get::<abi::StateExport>(abi::STATE_SYMBOL) }) else {
+            return Ok(None);
+        };
+        let region = export();
+        if region.schema == 0 || region.bytes == 0
+            || !super::knobs::writable(map, region.data as usize, region.bytes)
+            || self.knobs.overlaps(region.data as usize, region.bytes)
+        {
+            return Err(crate::Error::Invalid);
+        }
+        Ok(Some(region))
+    }
+
+    /// Called once at the fence, so a waiting candidate gets the latest state.
+    /// Either side can opt out. Two providers that opt in must agree exactly.
+    pub(crate) fn migrate_from(&mut self, previous: &Self) -> crate::Result<bool> {
+        let Some(to) = self.region()? else { return Ok(false) };
+        let Some(from) = previous.region()? else { return Ok(false) };
+        if (from.schema, from.bytes) != (to.schema, to.bytes) {
+            return Err(crate::Error::Invalid);
+        }
+        // Distinct mappings, both still owned. Copying as bytes preserves padding.
+        unsafe { core::ptr::copy_nonoverlapping(from.data, to.data, to.bytes) };
+        Ok(true)
+    }
+
     /// The placement and tier hooks, in one round between Steps.
     ///
     /// The mechanism's counted state fills the ABI tables, the object runs
     /// once, and what it wrote becomes the mechanism's next table. A refusal
     /// (`INVALID`/`UNSUPPORTED` from the object) leaves both as they were.
+    #[cfg(test)]
     pub(crate) fn place(
         &mut self,
         placement: crate::engine::policy::abi::Placement,
@@ -247,6 +284,17 @@ impl Policy {
         table: Option<&dyn crate::model::Runtime<'_>>,
         inputs: &mut Inputs,
     ) -> Option<crate::engine::policy::abi::Placement> {
+        self.try_place(placement, counters, link, table, inputs).ok().flatten()
+    }
+
+    pub(crate) fn try_place(
+        &mut self,
+        placement: crate::engine::policy::abi::Placement,
+        counters: crate::engine::policy::Counters,
+        link: u64,
+        table: Option<&dyn crate::model::Runtime<'_>>,
+        inputs: &mut Inputs,
+    ) -> crate::Result<Option<abi::Placement>> {
         let mut context = abi::Context {
             placement,
             placement_out: placement,
@@ -259,7 +307,7 @@ impl Policy {
         };
         if !self.object.serves(abi::HOOK_PLACEMENT) {
             inputs.blocks.clear();
-            return None;
+            return Ok(None);
         }
         let table = table.filter(|_| self.object.serves(abi::HOOK_TIER))
             .filter(|table| table.read_swaps(&mut self.swaps));
@@ -271,13 +319,13 @@ impl Policy {
         if (self.object.entry)(&mut context) != abi::OK
             || inputs.blocks.iter().any(|row| row.target > 1 || row.index as usize >= inputs.blocks.len()) {
             inputs.blocks.clear();
-            return None;
+            return Err(crate::Error::Invalid);
         }
         if let Some(table) = table {
             table.write_swaps(&self.swaps);
         }
         let next = context.placement_out;
-        (next != placement).then_some(next)
+        Ok((next != placement).then_some(next))
     }
     /// Run the loaded Join policy once after batch planning, before any Step
     /// reader exists. Workers only borrow the resulting per-layer tables.
@@ -414,7 +462,7 @@ impl Policy {
 }
 
 /// Retained staging for the model counters and movable KV destinations.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Inputs {
     pub kv: Option<abi::KvRow>,
     pub states: alloc::vec::Vec<abi::StateRow>,

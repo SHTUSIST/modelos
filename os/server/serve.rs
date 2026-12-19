@@ -824,12 +824,31 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
             let body = write.then(|| &connection.input[connection.length..connection.length + connection.body]);
             unsafe { crate::tuning::control(json, instance, body) }
         }
+        Route::PolicyStatus(instance) | Route::PolicyRollback { instance, .. } => {
+            let result = unsafe { engine::owner::registry::get(instance) }.and_then(|live| {
+                if let Route::PolicyRollback { expected, .. } = route {
+                    live.rollback_policy(expected)?;
+                }
+                Ok(&live.updates)
+            });
+            match result {
+                Ok(u) => write!(json, concat!(
+                    r#"{{"accepted":true,"latest":{},"active":{},"previous":{},"queued":{},"superseded":{},"#,
+                    r#""failed":{},"rolled_back":{},"migrated":{}}}"#),
+                    u.latest, u.active, u.previous, u.queued, u.superseded, u.failed, u.rolled_back, u.migrated),
+                Err(error) => write!(json, r#"{{"accepted":false,"error":{}}}"#, error as u32),
+            }
+        }
         Route::PolicyObject { instance } => {
             let body = &connection.input[connection.length..connection.length + connection.body];
-            match unsafe { engine::attach_policy(instance, body) } {
-                Ok((bytes, version, placement, installed)) => write!(json, "{{\"accepted\":true,\"installed\":{},\"instance\":{},\"bytes\":{},\"version\":{},\"placement\":{{\"lru\":{},\"pcie_num\":{}}},\"error\":0}}",
-                    installed, instance, bytes, version, placement.lru != 0, placement.pcie_num),
-                Err(error) => write!(json, "{{\"accepted\":false,\"error\":{}}}", error as u32),
+            let result = unsafe { engine::attach_policy(instance, body) };
+            let update = unsafe { engine::owner::registry::get(instance) }.map_or(0, |live| live.updates.latest);
+            match result {
+                Ok((bytes, version, placement, installed)) => write!(json, concat!(
+                    r#"{{"accepted":true,"installed":{},"instance":{},"bytes":{},"version":{},"#,
+                    r#""placement":{{"lru":{},"pcie_num":{}}},"update":{},"error":0}}"#),
+                    installed, instance, bytes, version, placement.lru != 0, placement.pcie_num, update),
+                Err(error) => write!(json, r#"{{"accepted":false,"error":{},"update":{update}}}"#, error as u32),
             }
         }
         Route::Class { instance, .. } | Route::VramShare { instance, .. } => {

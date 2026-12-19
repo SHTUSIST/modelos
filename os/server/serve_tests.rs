@@ -557,37 +557,19 @@ fn a_posted_policy_object_attaches_to_the_instance_it_names() {
     // takes its range back out of the table before the memory is freed.
     let _pool = crate::platform::objects::HostPool::new(16 << 20);
     let header = crate::image::Envelope {
-        key: 23,
-        bytes: 1 << 20,
-        layers: 8,
-        hidden: 512,
-        kv_heads: 2,
-        vocab: 1000,
-        family: 1,
-        programs: 12,
-        sequence: 32,
-        output: 16,
-        batch: 2,
-        rows: 4,
+        key: 23, bytes: 1 << 20, layers: 8, hidden: 512, kv_heads: 2, vocab: 1000,
+        family: 1, programs: 12, sequence: 32, output: 16, batch: 2, rows: 4,
     };
     let id = unsafe {
-        crate::engine::owner::create_from_image(
-            &header,
-            b"posted-policy",
-            1 << 18,
-            crate::Policy::Deadline,
-            false,
-        )
-        .expect("the Image alone must be enough")
+        crate::engine::owner::create_from_image(&header, b"posted-policy", 1 << 18, crate::Policy::Deadline, false)
+            .expect("the Image alone must be enough")
     };
     let before = unsafe { registry::get(id).unwrap().policy_table() };
     assert_eq!(before.pcie_num, -1, "the Image's own table before the object");
     let object = crate::engine::policy::loaded::tests::sample();
-    let head = self::std::format!(
-        "POST /modelos/control/policy-object/{id} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-        object.len()
-    );
-    let mut wire = head.into_bytes();
+    let mut wire = std::format!(
+        "POST /modelos/control/policy-object/{id} HTTP/1.1\r\nContent-Length: {}\r\n\r\n", object.len()
+    ).into_bytes();
     wire.extend_from_slice(object);
     let mut p = Peer::new(4);
     let client = p.dial();
@@ -612,6 +594,14 @@ fn a_posted_policy_object_attaches_to_the_instance_it_names() {
     let after = unsafe { registry::get(id).unwrap().policy_table() };
     assert!(after.lru != 0);
     assert_eq!(after.pcie_num, 3);
+    let status = || control_body(&std::format!("GET /modelos/control/policy-object/{id} HTTP/1.1"));
+    assert!(text.contains(r#""update":2"#) && status().contains(r#""active":2"#), "{text}");
+    let rollback = |version| control_body(&std::format!("POST /modelos/control/policy-rollback/{id}/{version} HTTP/1.1"));
+    assert!(rollback(1).contains(r#""accepted":false"#));
+    assert!(rollback(2).contains(r#""accepted":true"#));
+    assert!(status().contains(r#""rolled_back":2"#));
+    assert_eq!(unsafe { registry::get(id).unwrap().policy_table() }, before);
+    assert!(rollback(2).contains(r#""accepted":false"#));
     for ready in [false, true] {
         if ready { unsafe { registry::get(id).unwrap().complete_activation(); } }
         for (prompt, valid) in [(r#""hello""#, true), (r#"["hello"]"#, true), ("[]", false), (r#"["a","b"]"#, false), ("[1]", false), (r#"[""]"#, false), ("null", false)] {

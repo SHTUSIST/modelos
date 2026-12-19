@@ -128,6 +128,60 @@ Uploading executable policy code, creating an Image and issuing a lifecycle
 command remain separate operations. Build features and Image capacities
 cannot be changed through this endpoint.
 
+### Optional policy parameters
+
+A trusted Instance policy can export `mos_policy_tuning_v1`, a C function
+returning a pointer to its writable [Registration](../policy-abi/src/tuning.rs).
+Omit the export or return an empty registration to manage settings privately.
+The [sample](../policy-sample/src/lib.rs) registers two slots. For example,
+`policy.pcie=64&policy.eviction=2&net.ingress=8` chooses a PCIe share,
+clock eviction and a network budget in one request.
+
+Each mapping owns up to eight signed 64-bit integer slots. Supply inclusive
+bounds or one to four labels with IDs starting at 1. Names (24 bytes) and
+labels (16 bytes) accept ASCII letters, digits, hyphens and underscores.
+The loader rejects malformed tables. Only the owner writes the value slots.
+The policy reads them on its next hook. Private writes require an idle
+Instance with no queued replacement. Rebinding the same object on wake
+retains its settings. A replacement declares its own defaults.
+
+### Updating an Instance policy
+
+Only load trusted native code. A hook shares the owner's address space.
+The control path can recover from a refused trial, not a crash or a hang.
+
+```sh
+root=http://guest:8000/modelos/control
+curl --data-binary @candidate.so "$root/policy-object/7"
+curl "$root/policy-object/7"
+curl -X POST "$root/policy-rollback/7/2"
+```
+
+A POST returns an `update` number. The boot object is 1. GET reports the
+latest request, active and queued generations, the available previous
+generation and the most recent superseded, failed and rolled-back numbers.
+Zero means none. Poll until the returned number becomes active or terminal.
+Read back before issuing a second update, since only the last event of
+each kind is retained. A newer valid upload replaces a queued candidate.
+A device reset fails the queued update.
+
+At the Step fence the owner transfers compatible state and tries the
+candidate's first placement round. A schema mismatch or refused round
+leaves the incumbent and its tables in place. Successful installation
+retains one previous mapping until another install, rollback or rebind.
+The last path component of a rollback must match the active generation.
+Rollback needs an idle boundary and no pending update. It restores the
+previous mapping and table while respecting newer operator settings.
+Already executed work, cache movement and model output are irreversible.
+
+To carry learned state, both objects export `mos_policy_state_v1` returning
+a [StateRegion](../policy-abi/src/lib.rs) with identical nonzero schema and
+size. It must cover pointer-free data owned by the mapping, disjoint from
+the tuning table. The default policy transfers measured PCIe and draft
+statistics. If either export is absent, the candidate starts with its own
+state and the operator's placement defaults. GET reports `migrated` for
+the active object. The policy ABI version and the update number are distinct.
+
 ## Depends on
 
 `os::engine` (Instance, `admit_paced`), `os::net` (kernel build only).

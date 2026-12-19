@@ -165,6 +165,14 @@ fn loaded_placement_controls_block_targets_and_refusals_publish_no_moves() {
         assert_eq!(policy.place(abi::Placement::NONE, Default::default(), 0, None, &mut inputs), None);
         assert!(inputs.blocks.is_empty());
     }
+    instance.policy_inputs.blocks = rows.into();
+    let mut bad = Policy::new(sample()).unwrap();
+    bad.object.entry = bad_target;
+    let before = instance.policy_table();
+    assert_eq!(instance.attach_policy(Box::new(bad)), Err(crate::Error::Invalid));
+    assert_eq!((instance.updates.active, instance.updates.failed), (2, 3));
+    assert_eq!(instance.policy_table(), before);
+    assert_eq!(instance.policy_inputs.blocks[0].target, rows[0].target);
     policy.object.hooks = 0;
     inputs.blocks = rows.into();
     assert_eq!(policy.place(abi::Placement::NONE, Default::default(), 0, None, &mut inputs), None);
@@ -329,6 +337,9 @@ fn measured_mtp_cost_can_disable_proposals_without_a_lookup_history() {
     drafts.mtp_len = 2;
     run_drafts(&mut fresh, &mut drafts, &Inputs::default());
     assert_eq!(drafts.mtp_len, 2, "the original prior keeps its available proposals");
+    assert_eq!(fresh.migrate_from(&policy), Ok(true));
+    run_drafts(&mut fresh, &mut drafts, &Inputs::default());
+    assert_eq!(drafts.mtp_len, 0, "the replacement kept measured costs");
 }
 
 #[test]
@@ -338,17 +349,10 @@ fn the_default_object_refines_the_one_request_share_and_a_fixed_share_holds() {
     let run = |table: crate::engine::policy::abi::Placement| {
         let mut policy = Policy::new(DEFAULT).expect("the default object loads");
         let mut seen = crate::engine::policy::Counters {
-            alone_windows: 1,
-            blob_bytes: 1_500_000,
-            pcie_image: 141,
-            ..Default::default()
+            alone_windows: 1, blob_bytes: 1_500_000, pcie_image: 141, ..Default::default()
         };
         let link = 13_000_000_000;
-        assert_eq!(
-            policy.place(table, seen, link, None, &mut Inputs::default()),
-            None,
-            "the first window starts it"
-        );
+        assert_eq!(policy.place(table, seen, link, None, &mut Inputs::default()), None, "the first window starts it");
         let mut changed = None;
         for _ in 0..48 {
             seen.alone_windows += 1;
@@ -361,10 +365,7 @@ fn the_default_object_refines_the_one_request_share_and_a_fixed_share_holds() {
     };
     let open = crate::engine::policy::abi::Placement::NONE;
     assert_eq!(run(open).and_then(|t| t.automatic()), Some(38), "3/20 of 256");
-    let fixed = crate::engine::policy::abi::Placement {
-        pcie_num: 0,
-        ..open
-    };
+    let fixed = crate::engine::policy::abi::Placement { pcie_num: 0, ..open };
     assert_eq!(run(fixed), None, "a share the table fixes is never refined");
 }
 

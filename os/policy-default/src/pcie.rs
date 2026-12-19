@@ -10,6 +10,7 @@
 const POOL_FACTOR: f64 = 1.85;
 
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct PcieAuto {
     on: bool,
     link_gbps: f64,

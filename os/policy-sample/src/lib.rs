@@ -5,7 +5,7 @@
 //!
 //! It is the loader's fixture: `loaded`'s host test builds this crate and
 //! loads the result, and nothing in the image links it. What it writes is
-//! deliberately visible in a table: the fixed PCIe share 3, the RAM walk in
+//! deliberately visible in a table: by default the PCIe share 3, the RAM walk in
 //! LRU order, no tail skip; and, when the model has a Join bank, every key
 //! that is not resident in VRAM goes to the CPU under the Scan strategy.
 
@@ -14,6 +14,7 @@
 extern crate compiler_builtins;
 
 use modelos_policy_abi::{
+    tuning::{Parameter, Registration},
     Context, Join, HOOK_DRAFT, HOOK_JOIN, HOOK_PLACEMENT, HOOK_PLAN, HOOK_ROUTE, HOOK_TIER, OK,
 };
 
@@ -30,6 +31,17 @@ pub static mos_policy_version: u32 = modelos_policy_abi::VERSION;
 #[no_mangle]
 pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOOK_JOIN | HOOK_ROUTE | HOOK_PLAN;
 
+/// The owner writes only these two slots. The rest of the policy stays private.
+static mut SETTINGS: Registration = Registration::new(&[
+    Parameter::integer("pcie", 3, 0, 256),
+    Parameter::choice("eviction", 1, &["lru", "clock"]),
+]);
+
+#[no_mangle]
+pub extern "C" fn mos_policy_tuning_v1() -> *mut Registration {
+    core::ptr::addr_of_mut!(SETTINGS)
+}
+
 #[no_mangle]
 pub extern "C" fn mos_policy(context: *mut Context) -> i32 {
     if context.is_null() {
@@ -40,8 +52,11 @@ pub extern "C" fn mos_policy(context: *mut Context) -> i32 {
     if context.version != modelos_policy_abi::VERSION {
         return modelos_policy_abi::UNSUPPORTED;
     }
-    context.placement_out.lru = 1;
-    context.placement_out.pcie_num = 3;
+    // Safety: the serialized owner does not tune a mapped object during a hook.
+    unsafe {
+        context.placement_out.pcie_num = SETTINGS.fields[0].value as i32;
+        context.placement_out.lru = u32::from(SETTINGS.fields[1].value == 1);
+    }
     context.placement_out.pcie_auto = -1;
     if context.hooks & HOOK_PLACEMENT != 0 && context.block_len != 0 {
         for row in unsafe { core::slice::from_raw_parts_mut(context.blocks, context.block_len as usize) } {

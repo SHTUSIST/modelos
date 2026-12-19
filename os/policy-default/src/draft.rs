@@ -43,6 +43,7 @@ pub struct Pick {
 /// Strata's `DraftPolicy`, one per Instance (Strata keeps one per serve
 /// process).
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct DraftPolicy {
     max_t: usize,
     cost: [f64; MAX_T + 1],

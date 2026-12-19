@@ -8,6 +8,7 @@ pub mod batch;
 pub mod budget;
 #[cfg(test)]
 mod kv;
+pub(crate) mod knobs;
 pub mod loaded;
 pub mod schedule;
 

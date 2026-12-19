@@ -5,7 +5,7 @@ use crate::{
     disk::weights::LANES,
     engine::{
         owner::registry::{self, Metadata},
-        policy::schedule::Class,
+        policy::{abi::tuning::MAX_PARAMETERS, knobs, schedule::Class},
     },
     server::http::{ordinal, Buffer},
     Error, Instance, Policy, Result, StepBudget,
@@ -97,6 +97,27 @@ impl Field {
     }
 }
 
+// A 24-byte name, three signed decimal i64s, four 16-byte labels and
+// framing fit in 320 bytes. Leave 4 KiB for built-ins and the live table.
+const _: () = assert!(crate::server::stage::OUTPUT_BYTES >= 4096 + MAX_PARAMETERS * 320);
+
+fn write_registered(out: &mut Buffer<'_>, registered: &knobs::Knobs) -> fmt::Result {
+    for field in registered.fields() {
+        write!(out, r#","policy.{}":{{"value":{},"min":{},"max":{},"scope":"policy","applies":"next-hook""#,
+            knobs::text(&field.name), field.value, field.min, field.max)?;
+        if field.choices[0][0] != 0 {
+            out.write_str(r#","choices":{"#)?;
+            for (i, label) in field.choices.iter().take_while(|label| label[0] != 0).enumerate() {
+                if i != 0 { out.write_char(',')?; }
+                write!(out, r#""{}":"{}""#, i + 1, knobs::text(label))?;
+            }
+            out.write_char('}')?;
+        }
+        out.write_char('}')?;
+    }
+    Ok(())
+}
+
 type Target = (&'static mut Metadata, &'static mut Instance<'static>);
 
 /// The management routes borrow metadata and engine from the same entry.
@@ -149,11 +170,12 @@ pub(crate) fn select(
     }
     instance.engine.set_placement(table);
     instance.configured_placement = table;
+    instance.updates.reconfigure(table);
     instance.policy = policy;
     Ok(())
 }
 
-fn apply((meta, instance): &mut Target, fields: &[Field]) -> Result<()> {
+fn apply((meta, instance): &mut Target, fields: &[Field], patch: &knobs::Patch) -> Result<()> {
     let mut limits = instance.limits;
     let mut policy = instance.policy;
     let mut table = instance.configured_placement;
@@ -188,15 +210,21 @@ fn apply((meta, instance): &mut Target, fields: &[Field]) -> Result<()> {
     if auto == Some(true) && share.is_some() {
         return Err(Error::Invalid);
     }
+    let private = patch.iter().any(Option::is_some);
+    if private && instance.updates.queued != 0 {
+        return Err(Error::State);
+    }
     if placement {
         select(instance, policy, table)?;
-    } else if limits.step != instance.limits.step {
+    } else if limits.step != instance.limits.step || private {
         if instance.step_in_flight() {
             return Err(Error::State);
         }
         // Discard a prepared successor without changing a loaded policy's table.
         instance.engine.set_placement(instance.policy_table());
     }
+    // No fallible operation remains. Publish into the same mapping we validated.
+    instance.loaded.knobs.publish(patch);
     instance.limits = limits;
     meta.class = class;
     if let Some(bytes) = share {
@@ -221,8 +249,14 @@ pub(crate) unsafe fn control(out: &mut Buffer<'_>, id: Option<u64>, body: Option
         let mut local = owner.as_ref().map(instance_fields);
         if let Some(body) = body {
             let text = core::str::from_utf8(body).map_err(|_| Error::Invalid)?;
+            let mut patch = [None; MAX_PARAMETERS];
             for pair in text.split('&') {
                 let (name, raw) = pair.split_once('=').ok_or(Error::Invalid)?;
+                if let Some(key) = name.strip_prefix("policy.") {
+                    let (_, instance) = owner.as_ref().ok_or(Error::Invalid)?;
+                    instance.loaded.knobs.stage(&mut patch, key, raw)?;
+                    continue;
+                }
                 global
                     .iter_mut()
                     .chain(local.iter_mut().flatten())
@@ -231,7 +265,7 @@ pub(crate) unsafe fn control(out: &mut Buffer<'_>, id: Option<u64>, body: Option
                     .stage(raw)?;
             }
             if let (Some(owner), Some(fields)) = (&mut owner, &local) {
-                apply(owner, fields)?;
+                apply(owner, fields, &patch)?;
             }
             for (field, setting) in global.iter().zip([&READ_LANES, &INGRESS, &EGRESS]) {
                 if field.changed {
@@ -240,7 +274,7 @@ pub(crate) unsafe fn control(out: &mut Buffer<'_>, id: Option<u64>, body: Option
             }
             local = owner.as_ref().map(instance_fields);
         }
-        Ok((local, owner.map(|(_, instance)| (instance.policy_table(), instance.step_in_flight()))))
+        Ok((local, owner.map(|(_, instance)| instance)))
     })();
     let (local, state) = match result {
         Ok(fields) => fields,
@@ -253,8 +287,12 @@ pub(crate) unsafe fn control(out: &mut Buffer<'_>, id: Option<u64>, body: Option
         }
         field.write(out, if i < global.len() { "global" } else { "instance" })?;
     }
+    if let Some(instance) = &state {
+        write_registered(out, &instance.loaded.knobs)?;
+    }
     out.write_char('}')?;
-    if let Some((table, busy)) = state {
+    if let Some(instance) = state {
+        let (table, busy) = (instance.policy_table(), instance.step_in_flight());
         write!(
             out,
             r#","step_in_flight":{busy},"placement":{{"lru":{},"pcie_num":{},"pcie_auto":{},"prefill":{},"tail_skip":{},"ram_keep":{}}}"#,

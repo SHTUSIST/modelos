@@ -52,6 +52,7 @@ pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOO
 /// What the object keeps between rounds: `PcieAuto` and the windows it has
 /// read, the decode windows the adaptive tier has counted, and the draft
 /// policy's learned costs.
+#[repr(C)]
 struct State {
     pcie: pcie::PcieAuto,
     pcie_started: bool,
@@ -71,6 +72,17 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
     decode: 0,
     draft: draft::DraftPolicy::new(draft::MAX_T),
 }));
+
+/// The counters and learned costs have no references into the old mapping.
+/// Bump the low word for any change to State, PcieAuto or DraftPolicy.
+#[no_mangle]
+pub extern "C" fn mos_policy_state_v1() -> modelos_policy_abi::StateRegion {
+    modelos_policy_abi::StateRegion {
+        schema: 0x4d4f5344_00000001,
+        data: STATE.0.get().cast(),
+        bytes: core::mem::size_of::<State>(),
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn mos_policy(context: *mut Context) -> i32 {

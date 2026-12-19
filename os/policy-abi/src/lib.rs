@@ -18,6 +18,22 @@ pub const VERSION: u32 = 20;
 
 /// OK, and the tables it was handed are the ones the mechanism reads now.
 pub const OK: i32 = 0;
+
+pub mod tuning;
+
+/// Optional opt-in to moving private, pointer-free state between two live
+/// mappings. The provider owns this writable region for the mapping's life.
+/// Change schema whenever layout or meaning changes. Use a unique nonzero
+/// family/version pair. Never include a pointer, lock or device handle.
+#[repr(C)]
+pub struct StateRegion {
+    pub schema: u64,
+    pub data: *mut u8,
+    pub bytes: usize,
+}
+pub const STATE_SYMBOL: &str = "mos_policy_state_v1";
+pub type StateExport = extern "C" fn() -> StateRegion;
+
 /// The tables are inconsistent (a length beyond its array, a zero shape).
 pub const INVALID: i32 = 1;
 /// A hook this policy does not serve (a table the mechanism does not have).

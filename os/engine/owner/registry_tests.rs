@@ -376,65 +376,34 @@ fn a_typed_instance_is_created_with_no_context_at_all() {
 
 #[test]
 fn the_control_port_attaches_a_loaded_object_to_the_instance_it_names() {
-    // The route's whole path but the HTTP framing: bytes of a built object
-    // in, the named Instance's own table out. The Instance is registered but
-    // not Ready, which is a state the attachment does not depend on; what it
-    // refuses is a Flight, and there is none.
     let header = crate::image::Envelope {
-        key: 19,
-        bytes: 1 << 20,
-        layers: 8,
-        hidden: 512,
-        kv_heads: 2,
-        vocab: 1000,
-        family: 1,
-        programs: 12,
-        sequence: 32,
-        output: 16,
-        batch: 2,
-        rows: 4,
+        key: 19, bytes: 1 << 20, layers: 8, hidden: 512, kv_heads: 2, vocab: 1000,
+        family: 1, programs: 12, sequence: 32, output: 16, batch: 2, rows: 4,
     };
     unsafe {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         provision();
-        let id = crate::engine::owner::create_from_image(
-            &header,
-            b"typed-with-policy",
-            1 << 18,
-            Policy::Lru,
-            false,
-        )
-        .expect("the Image alone must be enough");
+        let id = crate::engine::owner::create_from_image(&header, b"typed-with-policy", 1 << 18, Policy::Lru, false).unwrap();
         let instance = get(id).unwrap();
         assert_eq!(instance.image().bounds().max_batch, 2);
-        assert_eq!(instance.policy, Policy::Lru);
-        assert_eq!(instance.state(), InstanceState::Activating);
-        let attached = crate::engine::attach_policy(id, crate::engine::policy::loaded::tests::sample())
-            .expect("the built sample attaches");
+        assert_eq!((instance.policy, instance.state()), (Policy::Lru, InstanceState::Activating));
+        let sample = crate::engine::policy::loaded::tests::sample();
+        let attached = crate::engine::attach_policy(id, sample).unwrap();
         assert_eq!(attached.1, crate::engine::policy::abi::VERSION);
-        assert!(attached.0 >= crate::engine::policy::loaded::tests::sample().len() as u64);
-        // The sample's table, on the Instance the route named, at the
-        // attachment and not at a later Step.
-        assert_eq!((attached.2.lru, attached.3), (1, true), "an idle Instance installs at once");
-        assert_eq!(attached.2.pcie_num, 3);
-        let instance = get(id).unwrap();
-        assert_eq!(instance.policy_table(), attached.2);
-        // An unregistered Instance and a body that is no object are both
-        // refusals, and neither touches a live Instance's table.
-        assert_eq!(
-            crate::engine::attach_policy(id + 100, crate::engine::policy::loaded::tests::sample()).err(),
-            Some(Error::Invalid)
-        );
-        assert_eq!(
-            crate::engine::attach_policy(id, b"not an object").err(),
-            Some(Error::Invalid)
-        );
+        assert!(attached.0 >= sample.len() as u64);
+        assert_eq!((attached.2.lru, attached.2.pcie_num, attached.3), (1, 3, true));
+        assert_eq!(get(id).unwrap().policy_table(), attached.2);
+        assert_eq!(crate::engine::attach_policy(id + 100, sample).err(), Some(Error::Invalid));
+        assert_eq!(crate::engine::attach_policy(id, b"not an object").err(), Some(Error::Invalid));
+        // Corrupt the sample's registered name without changing the rest of the ELF.
+        let mut invalid = sample.to_vec();
+        let name = b"eviction\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let at = invalid.windows(name.len()).position(|w| w == name).unwrap();
+        invalid[at] = b'"';
+        assert_eq!(crate::engine::attach_policy(id, &invalid).err(), Some(Error::Invalid));
         assert_eq!(get(id).unwrap().policy_table(), attached.2);
         retire_fixture(id);
-        assert!(
-            entries().next().is_none(),
-            "the typed Instance left nothing behind"
-        );
+        assert!(entries().next().is_none(), "the typed Instance left nothing behind");
     }
 }
 
@@ -460,7 +429,7 @@ fn workload_class_belongs_to_the_logical_instance_and_survives_owner_passes() {
         let mut p = crate::net::stack::tests::Peer::new(4);
         let (client, index) = p.connect();
         let mut c = [Connection { used: true, ..Connection::EMPTY }];
-        let mut out = std::vec![0; 4096];
+        let mut out = std::vec![0; crate::server::stage::OUTPUT_BYTES];
         let mut request = |verb, path: &str, body: &str, blocked: Option<&dyn Fn()>| -> Value {
             let wire = format!("{verb} /modelos/control/{path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             p.send(client, wire.as_bytes());
@@ -557,6 +526,31 @@ fn workload_class_belongs_to_the_logical_instance_and_survives_owner_passes() {
         }
         assert_eq!(tune("POST", &restore)["placement"]["lru"], 1);
         assert_eq!(explicit_vram_share(id), Ok(None));
+
+        assert!(params.get("policy.pcie").is_none());
+        assert_eq!(tune("POST", "policy.pcie=8")["accepted"], false);
+        crate::engine::attach_policy(id, crate::engine::policy::loaded::tests::sample()).unwrap();
+        let settings = tune("GET", "");
+        let knobs = &settings["parameters"];
+        assert_eq!(knobs["policy.eviction"]["choices"], json!({"1":"lru","2":"clock"}));
+        assert_eq!(knobs["policy.pcie"], json!({"value":3,"min":0,"max":256,"scope":"policy","applies":"next-hook"}));
+        for bad in ["policy.eviction=0", "policy.pcie=1", "policy.pcieX=1", "class=3"] {
+            let patch = format!("net.ingress=5&class=1&policy.pcie=99&{bad}");
+            assert_eq!(tune("POST", &patch)["accepted"], false);
+            assert_eq!(tune("GET", "")["parameters"], *knobs);
+        }
+        assert_eq!(tune("POST", "policy.pcie=257")["accepted"], false);
+        assert_eq!(tune("POST", "policy.pcie=64&class=1")["parameters"]["class"]["value"], 1);
+        let updated = tune("POST", "policy.eviction=2");
+        assert_eq!(updated["parameters"]["policy.pcie"]["value"], 64);
+        for restart in [false, true] {
+            let instance = get(id).unwrap();
+            if restart { instance.restart_placement(); }
+            instance.policy_round();
+            let table = instance.policy_table();
+            assert_eq!((table.pcie_num, table.lru), (64, 0));
+            assert_eq!(tune("GET", "")["parameters"], updated["parameters"]);
+        }
         retire_fixture(id);
         assert_eq!(workload_class(id), Err(Error::Invalid));
         assert_eq!(set_workload_class(id, Class::Latency), Err(Error::Invalid));

@@ -96,6 +96,8 @@ pub enum Route {
     Train(u64),
     Training(u64),
     CancelTraining(u64),
+    PolicyStatus(u64),
+    PolicyRollback { instance: u64, expected: u64 },
     PolicyObject {
         instance: u64,
     },
@@ -229,7 +231,14 @@ fn route_of(method: &str, path: &str) -> Option<Route> {
                 let id = instance_id(id)?;
                 (match method { "POST" => Train(id), "DELETE" => CancelTraining(id), _ => Training(id) }, "GET, HEAD, POST, DELETE")
             }
-            ("policy-object", Some(id)) => (PolicyObject { instance: instance_id(id)? }, "POST"),
+            ("policy-object", Some(id)) => {
+                let instance = instance_id(id)?;
+                (if method == "POST" { PolicyObject { instance } } else { PolicyStatus(instance) }, "GET, HEAD, POST")
+            }
+            ("policy-rollback", Some(args)) => {
+                let (id, expected) = args.split_once('/')?;
+                (PolicyRollback { instance: instance_id(id)?, expected: instance_id(expected)? }, "POST")
+            }
             ("policy", Some(operand)) => {
                 let (id, name) = operand.split_once('/')?;
                 (Policy { instance: instance_id(id)?, policy: crate::engine::Policy::named(name.as_bytes())? }, "POST")

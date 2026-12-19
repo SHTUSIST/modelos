@@ -535,11 +535,14 @@ fn a_device_failure_resets_the_instance_and_its_wake_serves_a_new_request() {
         assert_eq!(c.submit_step(0), if post { Err(Error::Engine) } else { Ok(true) });
         let ticket = c.engine.task.as_ref().unwrap().step.id();
         if !post {
+            let candidate = crate::policy::loaded::Policy::new(crate::policy::loaded::tests::sample()).unwrap();
+            assert_eq!(c.attach_policy(Box::new(candidate)), Ok(false));
             c.knobs.fail_poll.set(!completed);
             c.knobs.fail_completion.set(completed.then_some(Error::Capacity));
             c.knobs.polls.set(0);
             assert_eq!(c.poll_step(&mut events, 0), Err((Error::Engine, 0)));
         }
+        if !post { assert_eq!((c.updates.queued, c.updates.failed), (0, 2)); }
         assert_eq!(c.state(), InstanceState::Quiescing);
         assert!(c.admit(admission(2, 10), &[3, 4]).is_err());
         if !completed {
@@ -719,10 +722,19 @@ fn a_round_publishes_the_join_table_the_object_wrote() {
     let before = plain.policy_table();
     assert_eq!(crate::tuning::select(&mut plain, Policy::Lru, Policy::Lru.placement()), Err(Error::State));
     assert!(plain.attach_policy(sample()).is_ok_and(|now| !now), "a Step in flight queues the object");
+    assert_eq!(plain.attach_policy(sample()), Ok(false));
+    assert_eq!((plain.updates.superseded, plain.updates.queued), (2, 3));
     assert_eq!(plain.policy_table(), before, "the sealed Step keeps the table it was prepared with");
     plain.engine.planned_slot = Some((Phase::Decode, 0, host::slots().reserve().unwrap()));
     assert!(plain.poll_step(&mut [None; 4], 0).is_ok_and(|events| events == Some(1)) && !plain.step_in_flight() && plain.pending_policy.is_none() && plain.engine.planned_slot.is_none(), "the object installs when the last Step retires, with no later submit");
+    assert_eq!((plain.updates.active, plain.updates.queued), (3, 0));
     assert!(plain.policy_table().pcie_num == 3 && plain.engine.native.as_deref().unwrap().join_policy().is_none());
+    let default = crate::policy::loaded::Policy::new(crate::policy::loaded::DEFAULT).unwrap();
+    assert_eq!(plain.attach_policy(Box::new(default)), Ok(true));
+    assert_eq!(plain.policy_table(), before, "an unrelated object starts from operator settings");
+    crate::tuning::select(&mut plain, Policy::Lru, Policy::Lru.placement()).unwrap();
+    plain.rollback_policy(4).unwrap();
+    assert_eq!(plain.policy_table(), Policy::Lru.placement());
 }
 
 #[test]
