@@ -34,7 +34,7 @@ pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOO
 /// The owner writes only these two slots. The rest of the policy stays private.
 static mut SETTINGS: Registration = Registration::new(&[
     Parameter::integer("pcie", 3, 0, 256),
-    Parameter::choice("eviction", 1, &["lru", "clock"]),
+    Parameter::choice("eviction", 1, &["lru", "random"]),
 ]);
 
 #[no_mangle]

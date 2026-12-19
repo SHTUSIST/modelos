@@ -135,7 +135,7 @@ returning a pointer to its writable [Registration](../policy-abi/src/tuning.rs).
 Omit the export or return an empty registration to manage settings privately.
 The [sample](../policy-sample/src/lib.rs) registers two slots. For example,
 `policy.pcie=64&policy.eviction=2&net.ingress=8` chooses a PCIe share,
-clock eviction and a network budget in one request.
+random eviction and a network budget in one request.
 
 Each mapping owns up to eight signed 64-bit integer slots. Supply inclusive
 bounds or one to four labels with IDs starting at 1. Names (24 bytes) and

@@ -532,7 +532,7 @@ fn workload_class_belongs_to_the_logical_instance_and_survives_owner_passes() {
         crate::engine::attach_policy(id, crate::engine::policy::loaded::tests::sample()).unwrap();
         let settings = tune("GET", "");
         let knobs = &settings["parameters"];
-        assert_eq!(knobs["policy.eviction"]["choices"], json!({"1":"lru","2":"clock"}));
+        assert_eq!(knobs["policy.eviction"]["choices"], json!({"1":"lru","2":"random"}));
         assert_eq!(knobs["policy.pcie"], json!({"value":3,"min":0,"max":256,"scope":"policy","applies":"next-hook"}));
         for bad in ["policy.eviction=0", "policy.pcie=1", "policy.pcieX=1", "class=3"] {
             let patch = format!("net.ingress=5&class=1&policy.pcie=99&{bad}");
