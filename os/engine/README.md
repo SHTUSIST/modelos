@@ -81,9 +81,26 @@ before their backing is reclaimed, and explicit VRAM shares stay set.
 An accepted Request ages after one measured Step of
 lateness. The oldest aged Instance stops yielding to shorter Steps and receives
 the high runlist; conflicting shared/captured channels drain before posting it.
-These pacing and runlist choices are the owner's object's (`HOOK_SCHEDULE`,
-`policy-default`'s `schedule`); `POST /modelos/control/owner-object` installs
-another at the next pass; an object without `HOOK_SCHEDULE` is refused. The engine keeps one Step per shared channel itself.
+The owner's `HOOK_SCHEDULE` decides pacing and runlist priority across
+Instances. The engine still enforces one Step per shared channel.
+
+`POST /modelos/control/owner-object` takes a trusted policy ELF. Objects
+without `HOOK_SCHEDULE` are refused before staging. An accepted POST returns
+`state: "staged"`, a new `ticket` and the current `active` ticket. A later
+accepted POST supersedes an untried candidate. The next nonempty schedule
+tries the candidate with the actual contenders. Only dispatch, the two
+`kept` words per Instance and the High compute index may change. If the hook
+refuses or changes other fields, the incumbent decides the same pass with
+its last accepted state. The hook runs as native code without isolation.
+
+`GET /modelos/control/owner-object` reports the latest staged ticket and its
+`state` (`staged`, `active` or `rejected`), the active ticket and the most
+recent failed trial as `rejected`. Zero denotes the boot object or no failure.
+On replacement, matching nonzero `mos_schedule_state_version` exports (u32)
+carry the last accepted words by Instance ID. Otherwise the words start at
+zero. The default scheduler uses version 1 for the paced Step duration in
+nanoseconds and the number of observed Steps.
+
 The earliest token deadline selects the batch phase before phase fairness;
 equal deadlines retain rotation, and explicitly selected round-robin keeps phase fairness.
 Overdue prompt work takes a prompt-only turn so decode cannot spend its physical

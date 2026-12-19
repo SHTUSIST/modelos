@@ -274,6 +274,46 @@ fn the_route_hook_reads_the_costs_and_writes_the_variant() {
     );
 }
 
+pub(crate) fn forged_owner() -> OwnerPolicy {
+    extern "C" fn forged(context: *mut abi::Context) -> i32 {
+        let schedule = unsafe { &mut *(*context).schedule };
+        let row = unsafe { &mut *schedule.contenders };
+        row.kept = [1, 1];
+        row.compute = 1;
+        schedule.high = 0;
+        abi::OK
+    }
+    let mut bad = OwnerPolicy::default();
+    bad.object.entry = forged;
+    bad
+}
+
+#[test]
+fn owner_schedule_rejects_forged_inputs_and_preserves_the_last_good_state() {
+    let mut owner = OwnerPolicy::default();
+    let row = abi::Contender { id: 7, step_ns: 800, observed: 1, ..Default::default() };
+    let incumbent = owner.object.entry;
+    assert_eq!(owner.schedule([row].into_iter(), 1).unwrap().0[0].kept, [800, 1]);
+    owner.object.entry = forged_owner().object.entry;
+    assert!(owner.schedule([row].into_iter(), 2).is_none());
+    owner.object.entry = incumbent;
+    assert_eq!(owner.schedule([row].into_iter(), 3).unwrap().0[0].kept, [800, 1]);
+    assert_eq!(owner.refusals, 1);
+    let second = abi::Contender { id: 8, step_ns: 200, ..row };
+    let slower = abi::Contender { step_ns: 1600, observed: 2, ..row };
+    owner.schedule([row, second].into_iter(), 4).unwrap();
+    owner.stage(0, forged_owner());
+    let (rows, high) = owner.schedule([second, slower].into_iter(), 5).unwrap();
+    assert_eq!((high, rows[0].kept, rows[1].kept), (None, [200, 1], [900, 2]));
+    assert_eq!(owner.refusals, 2);
+    owner.stage(0, OwnerPolicy::default());
+    assert_eq!(owner.schedule([slower].into_iter(), 6).unwrap().0[0].kept, [900, 2]);
+    let mut incompatible = OwnerPolicy::default();
+    incompatible.schema = 0;
+    owner.stage(0, incompatible);
+    assert_eq!(owner.schedule([slower].into_iter(), 7).unwrap().0[0].kept, [1600, 2]);
+}
+
 #[test]
 fn a_body_that_is_not_a_policy_is_refused() {
     for bytes in [

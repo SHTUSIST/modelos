@@ -828,17 +828,6 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
                 Err(error) => write!(json, "{{\"accepted\":false,\"error\":{}}}", error as u32),
             }
         }
-        Route::OwnerObject => {
-            let body = &connection.input[connection.length..connection.length + connection.body];
-            match engine::policy::loaded::OwnerPolicy::new(body) {
-                Ok(object) => {
-                    let bytes = object.bytes();
-                    engine::owner_loop::install(object);
-                    write!(json, "{{\"accepted\":true,\"bytes\":{bytes},\"version\":{},\"error\":0}}", engine::policy::abi::VERSION)
-                }
-                Err(error) => write!(json, "{{\"accepted\":false,\"error\":{}}}", error as u32),
-            }
-        }
         Route::Class { instance, .. } | Route::VramShare { instance, .. } => {
             let applies = if matches!(route, Route::Class { .. }) { "new-channel" } else { "placement" };
             let result: Result<_> = (|| unsafe {
@@ -876,6 +865,22 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
             write!(json, "{{\"accepted\":{},\"instance\":{instance},\"policy\":\"{}\",\"placement\":{{\"lru\":{},\"pcie_num\":{}}},\"error\":{}}}",
                 result.is_ok(), policy.name().to_str().unwrap_or("unknown"), placement.lru != 0,
                 placement.pcie_num, result.err().map_or(0, |error| error as u32))
+        }
+        Route::OwnerObjectStatus => {
+            let (ticket, active, rejected, state) = engine::owner_loop::install_status();
+            write!(json, "{{\"ticket\":{ticket},\"state\":\"{state}\",\"active\":{active},\"rejected\":{rejected}}}")
+        }
+        Route::OwnerObject => {
+            let body = &connection.input[connection.length..connection.length + connection.body];
+            let (_, active, _, _) = engine::owner_loop::install_status();
+            match engine::policy::loaded::OwnerPolicy::new(body) {
+                Ok(object) => {
+                    let bytes = object.bytes();
+                    let ticket = engine::owner_loop::install(object);
+                    write!(json, "{{\"accepted\":true,\"bytes\":{bytes},\"version\":{},\"error\":0,\"state\":\"staged\",\"ticket\":{ticket},\"active\":{active}}}", engine::policy::abi::VERSION)
+                }
+                Err(error) => write!(json, "{{\"accepted\":false,\"error\":{},\"state\":\"rejected\",\"active\":{active}}}", error as u32),
+            }
         }
         Route::NativeImages => {
             json.write_str("{\"native_sources\":[")?;

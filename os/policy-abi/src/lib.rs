@@ -40,6 +40,9 @@ pub const HOOK_PLAN: u32 = 32;
 /// The owner's cross-Instance Step schedule (`Schedule`), asked only of the
 /// owner's own object.
 pub const HOOK_SCHEDULE: u32 = 64;
+/// Optional u32 export. Matching nonzero values declare compatible meanings
+/// for both Contender.kept words across an owner-object replacement.
+pub const SCHEDULE_STATE_SYMBOL: &str = "mos_schedule_state_version";
 
 /// One mechanism's counter row: what the model reported of one Object's own
 /// accesses, not every access and not an ownership grant.
@@ -248,8 +251,8 @@ pub struct Contender {
     /// Bit c: its runlist preempts channel c's on the device, both runlist
     /// priority and compute preemption enabled.
     pub preempts: u64,
-    /// The object's own words for it: zero the first time it is seen, then
-    /// what the object wrote the call before.
+    /// The last accepted words for this id. Initially zero unless both
+    /// owner objects declare the same nonzero schedule state version.
     pub kept: [u64; 2],
 }
 

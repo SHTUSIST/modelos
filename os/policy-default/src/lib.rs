@@ -52,6 +52,10 @@ pub static mos_policy_version: u32 = modelos_policy_abi::VERSION;
 #[no_mangle]
 pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOOK_ROUTE | HOOK_JOIN | HOOK_PLAN | HOOK_SCHEDULE;
 
+/// Version 1 keeps [paced Step time in ns, number of measured Steps] by id.
+#[no_mangle]
+pub static mos_schedule_state_version: u32 = 1;
+
 /// What the object keeps between rounds: `PcieAuto` and the windows it has
 /// read, the decode windows the adaptive tier has counted, and the draft
 /// policy's learned costs.

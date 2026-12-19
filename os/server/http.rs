@@ -97,13 +97,13 @@ pub enum Route {
     PolicyObject {
         instance: u64,
     },
-    /// `POST /modelos/control/owner-object`: the owner's object for decisions
-    /// that span Instances, installed at the next pass.
-    OwnerObject,
     Policy {
         instance: u64,
         policy: crate::engine::Policy,
     },
+    /// Stage a cross-Instance scheduler or read the latest trial result.
+    OwnerObject,
+    OwnerObjectStatus,
     /// Intent for newly assigned channels; a retained binding keeps affinity.
     Class {
         instance: u64,
@@ -227,11 +227,13 @@ fn route_of(method: &str, path: &str) -> Option<Route> {
                 (match method { "POST" => Train(id), "DELETE" => CancelTraining(id), _ => Training(id) }, "GET, HEAD, POST, DELETE")
             }
             ("policy-object", Some(id)) => (PolicyObject { instance: instance_id(id)? }, "POST"),
-            ("owner-object", None) => (OwnerObject, "POST"),
             ("policy", Some(operand)) => {
                 let (id, name) = operand.split_once('/')?;
                 (Policy { instance: instance_id(id)?, policy: crate::engine::Policy::named(name.as_bytes())? }, "POST")
             }
+            ("owner-object", None) => (
+                if method == "POST" { OwnerObject } else { OwnerObjectStatus }, "GET, HEAD, POST",
+            ),
             ("park" | "activate" | "prefix-flush" | "load" | "unload" | "prefix-spill", operand) => {
                 let verb = match verb {
                     "park" => Verb::Park, "activate" => Verb::Activate, "prefix-flush" => Verb::PrefixFlush,

@@ -871,6 +871,35 @@ fn control_body(line: &str) -> std::string::String {
 }
 
 #[test]
+fn owner_object_status_tracks_staging_activation_and_rejection() {
+    use crate::engine::{owner::registry::tests, owner_loop, policy::loaded};
+    let _pool = crate::platform::objects::HostPool::new(16 << 20);
+    let mut live = owner_loop::Live::new(None);
+    let control = |method, bytes: &[u8]| -> serde_json::Value {
+        let line = std::format!("{method} /modelos/control/owner-object HTTP/1.1");
+        let mut json = Buffer { bytes: &mut [0; 512], used: 0 };
+        write_control(&mut json, &Connection { route: http::route(line.as_bytes()),
+            body: bytes.len(), input: bytes.to_vec(), ..Connection::EMPTY }, 1).unwrap();
+        serde_json::from_slice(&json.bytes[..json.used]).unwrap()
+    };
+    let first = control("POST", loaded::DEFAULT);
+    assert_eq!(first["state"], "staged");
+    assert_eq!(control("POST", loaded::tests::sample())["accepted"], false);
+    unsafe { owner_loop::pass_once(&mut live, 1).unwrap(); }
+    assert_eq!(control("GET", &[])["state"], "staged");
+    let id = unsafe { tests::registered() };
+    unsafe { owner_loop::pass_once(&mut live, 2).unwrap(); }
+    assert_eq!(control("GET", &[])["active"], first["ticket"]);
+    let bad = owner_loop::install(loaded::tests::forged_owner());
+    unsafe { owner_loop::pass_once(&mut live, 3).unwrap(); }
+    let status = control("GET", &[]);
+    assert_eq!(status["state"], "rejected");
+    assert_eq!(status["ticket"], bad);
+    assert_eq!(status["active"], first["ticket"]);
+    unsafe { tests::discard_unbound_fixture(id).unwrap(); }
+}
+
+#[test]
 fn the_harness_routes_answer_without_a_model() {
     assert_eq!(control_body("GET /server_info HTTP/1.1"), "{\"internal_states\":[]}");
 }

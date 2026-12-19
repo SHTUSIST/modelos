@@ -365,18 +365,39 @@ impl Live {
     }
 }
 
-/// An owner object the control port loaded (`server::http::Route::OwnerObject`),
-/// until the next pass installs it.
-static INSTALLED: core::sync::atomic::AtomicPtr<OwnerPolicy> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+// One control owner stages updates and reads their receipts between passes.
+// Ticket 0 is the boot object. A second POST supersedes any untried object.
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+static INSTALLED: AtomicPtr<(u64, OwnerPolicy)> = AtomicPtr::new(core::ptr::null_mut());
+static REQUESTED: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+static REJECTED: AtomicU64 = AtomicU64::new(0);
 
-/// Make `object` the owner's object from the next pass on, in place of the
-/// one it runs; a later install before that pass replaces this one. No Flight
-/// holds an owner table, so no Step in flight refuses it.
-pub fn install(object: OwnerPolicy) {
-    let previous = INSTALLED.swap(Box::into_raw(Box::new(object)), core::sync::atomic::Ordering::AcqRel);
+/// Stage a trial for the next nonempty schedule. No Flight holds this table.
+pub fn install(object: OwnerPolicy) -> u64 {
+    let ticket = REQUESTED.fetch_add(1, Ordering::Relaxed) + 1;
+    let previous = INSTALLED.swap(Box::into_raw(Box::new((ticket, object))), Ordering::AcqRel);
     if !previous.is_null() {
         drop(unsafe { Box::from_raw(previous) });
     }
+    ticket
+}
+
+/// Record the result only once the hook has answered for actual contenders.
+pub(crate) fn finish_install(ticket: u64, accepted: bool) {
+    if ticket != 0 {
+        let receipt = if accepted { &ACTIVE } else { &REJECTED };
+        receipt.store(ticket, Ordering::Release);
+    }
+}
+
+/// Latest owner-object request, active ticket, last failed trial and latest state.
+pub(crate) fn install_status() -> (u64, u64, u64, &'static str) {
+    let ticket = REQUESTED.load(Ordering::Acquire);
+    let active = ACTIVE.load(Ordering::Acquire);
+    let rejected = REJECTED.load(Ordering::Acquire);
+    let state = if ticket == active { "active" } else if ticket == rejected { "rejected" } else { "staged" };
+    (ticket, active, rejected, state)
 }
 
 /// One pass over every registered Instance: post what can be posted, poll
@@ -396,7 +417,8 @@ pub unsafe fn pass_once(live: &mut Live, now: u64) -> core::result::Result<Pass,
     let activation = live.activation_turn(now, false);
     let next = INSTALLED.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
     if !next.is_null() {
-        live.owner = unsafe { Box::from_raw(next) };
+        let (ticket, object) = *unsafe { Box::from_raw(next) };
+        live.owner.stage(ticket, object);
     }
     live.candidates.extend(crate::engine::owner::registry::entries().filter_map(|(info, metadata, instance)| {
         let instance = instance?;

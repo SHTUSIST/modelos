@@ -87,7 +87,7 @@ fn image() -> Image {
     Image::candidate(1, b)
 }
 
-unsafe fn registered() -> u64 {
+pub(crate) unsafe fn registered() -> u64 {
     let image = image();
     prepare(image, Policy::Deadline, false).unwrap()
 }
