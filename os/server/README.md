@@ -96,6 +96,10 @@ idle Step boundary. Error 0 means invalid input or an unknown id. Error 2
 means the Instance is unavailable or busy. Read `step_in_flight` and retry
 after the Step retires. A successful write publishes all settings in one
 owner turn. Each consumer picks them up at its own `applies` boundary.
+All shared scalar declarations in [tuning.rs](../tuning.rs) generate both
+a read-only consumer handle and a discoverable entry. The owner checks
+the default against the bounds at compile time. Instance creation and the
+class and VRAM compatibility routes use the same assignment as a patch.
 Existing work keeps its original limits. After a lost response, read back
 the settings before retrying.
 

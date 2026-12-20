@@ -361,7 +361,7 @@ impl ReadLanes {
     ) -> Result<bool> {
         // Lowering the limit never withdraws a posted Move. Count even
         // high-numbered lanes until their completion tags have been collected.
-        let limit = crate::tuning::READ_LANES.load(core::sync::atomic::Ordering::Relaxed);
+        let limit = crate::tuning::READ_LANES.get();
         if limit < self.slots.len() && self.slots.iter().filter(|s| s.pending.is_some()).count() >= limit {
             return Ok(false);
         }
@@ -472,10 +472,14 @@ mod tests {
             }
             assert!(!reader.read(source, &target, 6656, 3).unwrap());
             let capped = |reader: &mut WeightReader, offset, tag| {
-                use {crate::tuning::READ_LANES, core::sync::atomic::Ordering::Relaxed};
-                READ_LANES.store(1, Relaxed);
+                let limit = |n| {
+                    let mut out = crate::server::http::Buffer { bytes: &mut [0; 8192], used: 0 };
+                    crate::tuning::control(&mut out, None, Some(std::format!("disk.read_lanes={n}").as_bytes()), None).unwrap();
+                    assert_eq!(crate::tuning::READ_LANES.get(), n);
+                };
+                limit(1);
                 let result = reader.read(source, &target, offset, tag);
-                READ_LANES.store(LANES, Relaxed);
+                limit(LANES);
                 result.unwrap()
             };
             let [a, b, c]: &mut [Lane; 3] = &mut core::array::from_fn(|i| Lane {

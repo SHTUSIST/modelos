@@ -15,82 +15,63 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-pub(crate) static READ_LANES: AtomicUsize = AtomicUsize::new(LANES);
-pub(crate) static INGRESS: AtomicUsize = AtomicUsize::new(32);
-pub(crate) static EGRESS: AtomicUsize = AtomicUsize::new(32);
-
-/// Consumers can only read the controls. Every writable cell, its descriptor,
-/// and its allowed interval appear together in the shared table below.
-pub(crate) struct Setting(AtomicUsize);
-impl Setting {
-    pub(crate) fn get(&self) -> usize { self.0.load(Relaxed) }
-}
-
 const PER_PASS: usize = crate::gpu::device::events::PER_PASS;
 const MILLIS: usize = (u64::MAX / 1_000_000) as usize;
-pub(crate) static ADMISSION: Setting = Setting(AtomicUsize::new(1));
-pub(crate) static WAKE: Setting = Setting(AtomicUsize::new(1));
-pub(crate) static RECLAIM: Setting = Setting(AtomicUsize::new(1));
-pub(crate) static RAM: Setting = Setting(AtomicUsize::new(1));
-pub(crate) static VRAM: Setting = Setting(AtomicUsize::new(1));
-pub(crate) static HALF_LIFE: Setting = Setting(AtomicUsize::new(
-    (crate::memory::access::HALF_LIFE_NS / 1_000_000) as usize,
-));
-pub(crate) static FAULT_BATCH: Setting = Setting(AtomicUsize::new(PER_PASS));
 
-pub(crate) static POOL_RESERVE: Setting = Setting(AtomicUsize::new(crate::memory::tier::POOL_RESERVE as usize));
-pub(crate) static RECORD_RESERVE: Setting = Setting(AtomicUsize::new(64));
-
-pub(crate) static NAGLE: Setting = Setting(AtomicUsize::new(0));
-pub(crate) static ACK_DELAY: Setting = Setting(AtomicUsize::new(0));
-pub(crate) static CONGESTION: Setting = Setting(AtomicUsize::new(1));
-pub(crate) static KV_PLACEMENT: Setting = Setting(AtomicUsize::new(
-    if cfg!(feature = "no-counter-placement") { 2 } else { 1 },
-));
-pub(crate) static COPY: Setting = Setting(AtomicUsize::new(
-    if crate::gpu::copy::Table::configured().independent { 1 } else { 2 },
-));
-
-struct Shared {
+/// Consumers get a read-only handle. Only the tuning owner can access the cell.
+pub(crate) struct Setting {
     name: &'static str,
-    cell: &'static AtomicUsize,
+    cell: AtomicUsize,
     min: usize,
     max: usize,
     applies: &'static str,
     choices: &'static [&'static str],
 }
-impl Shared {
-    const fn limit(name: &'static str, cell: &'static AtomicUsize, max: usize, applies: &'static str) -> Self {
-        Self { name, cell, min: 1, max, applies, choices: &[] }
+impl Setting {
+    const fn limit(name: &'static str, default: usize, min: usize, max: usize, applies: &'static str) -> Self {
+        assert!(min <= default && default <= max);
+        Self { name, cell: AtomicUsize::new(default), min, max, applies, choices: &[] }
     }
-    const fn policy(name: &'static str, setting: &'static Setting, choices: &'static [&'static str], applies: &'static str) -> Self {
-        Self { name, cell: &setting.0, min: 1, max: choices.len(), applies, choices }
+    const fn policy(name: &'static str, default: usize, choices: &'static [&'static str], applies: &'static str) -> Self {
+        Self { choices, ..Self::limit(name, default, 1, choices.len(), applies) }
     }
+    pub(crate) fn get(&self) -> usize { self.cell.load(Relaxed) }
     fn read(&self) -> Field {
-        Field::new(self.name, self.cell.load(Relaxed) as i128, self.min as i128, self.max as i128, self.applies)
+        Field::new(self.name, self.get() as i128, self.min as i128, self.max as i128, self.applies)
             .choices(self.choices)
     }
 }
 
-const SHARED: [Shared; 17] = [
-    Shared::limit("disk.read_lanes", &READ_LANES, LANES, "new-read"),
-    Shared::limit("net.ingress", &INGRESS, 32, "next-poll"),
-    Shared::limit("net.egress", &EGRESS, 32, "next-poll"),
-    Shared { min: 0, ..Shared::limit("net.nagle", &NAGLE.0, 1, "next-connection") },
-    Shared { min: 0, ..Shared::limit("net.ack_delay_ms", &ACK_DELAY.0, 500, "next-connection") },
-    Shared::policy("net.congestion", &CONGESTION, &["reno", "cubic"], "next-connection"),
-    Shared::policy("kv.placement", &KV_PLACEMENT, &["counters", "disabled"], "block-selection"),
-    Shared::policy("gpu.copy", &COPY, &["independent", "compute"], "new-lease"),
-    Shared::policy("admission.policy", &ADMISSION, &["deadline", "slot"], "next-admission"),
-    Shared::policy("wake.policy", &WAKE, &["defer", "eager"], "next-admission"),
-    Shared::policy("reclaim.policy", &RECLAIM, &["prefixes_first", "pool_first"], "ram-reclaim"),
-    Shared::policy("budget.ram", &RAM, &["measured", "equal"], "share-publication"),
-    Shared::policy("budget.vram", &VRAM, &["measured", "equal"], "share-publication"),
-    Shared { min: 0, ..Shared::limit("budget.pool_reserve_bytes", &POOL_RESERVE.0, usize::MAX, "expert-sizing") },
-    Shared { min: 0, ..Shared::limit("reclaim.record_reserve", &RECORD_RESERVE.0, crate::platform::objects::OBJECTS, "idle-reclaim") },
-    Shared::limit("kv.half_life_ms", &HALF_LIFE.0, MILLIS, "heat-read"),
-    Shared::limit("gpu.fault_batch", &FAULT_BATCH.0, PER_PASS, "fault-retry"),
-];
+// A declaration creates both the consumer handle and its discoverable entry.
+macro_rules! shared {
+    ($($id:ident = $setting:expr;)+) => {
+        $(pub(crate) static $id: Setting = $setting;)+
+        const SHARED: [&Setting; 17] = [$(&$id,)+];
+    };
+}
+shared! {
+    READ_LANES = Setting::limit("disk.read_lanes", LANES, 1, LANES, "new-read");
+    INGRESS = Setting::limit("net.ingress", 32, 1, 32, "next-poll");
+    EGRESS = Setting::limit("net.egress", 32, 1, 32, "next-poll");
+    NAGLE = Setting::limit("net.nagle", 0, 0, 1, "next-connection");
+    ACK_DELAY = Setting::limit("net.ack_delay_ms", 0, 0, 500, "next-connection");
+    CONGESTION = Setting::policy("net.congestion", 1, &["reno", "cubic"], "next-connection");
+    KV_PLACEMENT = Setting::policy("kv.placement", if cfg!(feature = "no-counter-placement") { 2 } else { 1 },
+                                   &["counters", "disabled"], "block-selection");
+    COPY = Setting::policy("gpu.copy", if crate::gpu::copy::Table::configured().independent { 1 } else { 2 },
+                           &["independent", "compute"], "new-lease");
+    ADMISSION = Setting::policy("admission.policy", 1, &["deadline", "slot"], "next-admission");
+    WAKE = Setting::policy("wake.policy", 1, &["defer", "eager"], "next-admission");
+    RECLAIM = Setting::policy("reclaim.policy", 1, &["prefixes_first", "pool_first"], "ram-reclaim");
+    RAM = Setting::policy("budget.ram", 1, &["measured", "equal"], "share-publication");
+    VRAM = Setting::policy("budget.vram", 1, &["measured", "equal"], "share-publication");
+    POOL_RESERVE = Setting::limit("budget.pool_reserve_bytes", crate::memory::tier::POOL_RESERVE as usize,
+                                  0, usize::MAX, "expert-sizing");
+    RECORD_RESERVE = Setting::limit("reclaim.record_reserve", 64, 0, crate::platform::objects::OBJECTS, "idle-reclaim");
+    HALF_LIFE = Setting::limit("kv.half_life_ms", (crate::memory::access::HALF_LIFE_NS / 1_000_000) as usize,
+                               1, MILLIS, "heat-read");
+    FAULT_BATCH = Setting::limit("gpu.fault_batch", PER_PASS, 1, PER_PASS, "fault-retry");
+}
 
 /// Defaults for new admissions and the next planning pass of one Instance.
 #[derive(Clone, Copy)]
@@ -346,7 +327,7 @@ fn apply((meta, instance): &mut Target, fields: &[Field], patch: &knobs::Patch) 
 pub(crate) unsafe fn control(
     out: &mut Buffer<'_>, id: Option<u64>, body: Option<&[u8]>, mut live: Option<&mut crate::engine::Live>,
 ) -> fmt::Result {
-    let mut global = SHARED.each_ref().map(Shared::read);
+    let mut global = SHARED.map(Setting::read);
     let mut priority = live.as_ref().map(|engine| {
         Field::new("schedule.priority", if engine.schedule_table.priority { 1 } else { 2 }, 1, 2,
                    "schedule-and-new-channel").choices(&["enabled", "low"])
@@ -390,7 +371,7 @@ pub(crate) unsafe fn control(
                     engine.set_priority(field.value == 1);
                 }
             }
-            for (field, setting) in global.iter().zip(&SHARED) {
+            for (field, setting) in global.iter().zip(SHARED) {
                 if field.changed {
                     setting.cell.store(field.value as usize, Relaxed);
                 }

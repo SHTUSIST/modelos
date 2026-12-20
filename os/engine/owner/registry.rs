@@ -107,7 +107,7 @@ pub unsafe fn set_workload_class(
     id: u64,
     class: crate::engine::policy::schedule::Class,
 ) -> Result<()> {
-    (*find(id)?).metadata.class = class;
+    crate::tuning::assign(&mut (*find(id)?).metadata, class, None, None);
     Ok(())
 }
 /// This Instance's VRAM share (design.md 6, quote 186: each Instance has its
@@ -119,9 +119,8 @@ pub unsafe fn vram_share(id: u64) -> Result<u64> {
 /// The operator's share, set through creation or the control route; it
 /// stays his, and the policy never writes over it.
 pub unsafe fn set_vram_share(id: u64, bytes: u64) -> Result<()> {
-    let p = find(id)?;
-    (*p).metadata.vram_share = bytes;
-    (*p).metadata.vram_share_set = true;
+    let meta = &mut (*find(id)?).metadata;
+    crate::tuning::assign(meta, meta.class, Some(bytes), None);
     Ok(())
 }
 /// The share the operator set, if he set one (an explicit 0, no cap,
