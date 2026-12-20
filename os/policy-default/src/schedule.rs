@@ -3,7 +3,18 @@
 //! contenders post this pass and whose Compute runlist runs High. The owner
 //! keeps each contender's `kept` words for this object between calls.
 
-use modelos_policy_abi::Schedule;
+use modelos_policy_abi::{Schedule, tuning::{Parameter, Registration}};
+
+static mut SETTINGS: Registration = Registration::new(&[
+    Parameter::integer("pacing_divisor", 8, 1, 64),
+    Parameter::integer("aging_steps", 1, 1, 64),
+]);
+
+/// Optional scheduler-only settings. Each mapped owner has its own copy.
+#[no_mangle]
+pub extern "C" fn mos_schedule_tuning_v1() -> *mut Registration {
+    core::ptr::addr_of_mut!(SETTINGS)
+}
 
 /// The Step time the owner paces an Instance by: a shorter Step takes it at
 /// once, a longer one moves it an eighth of the way. A long prefill Step then
@@ -12,7 +23,9 @@ use modelos_policy_abi::Schedule;
 /// tokens at medians of 1.7-2.5 s, 25 s for one, against 0.15 s in the fixed
 /// twin), and contention that lengthens a few Steps moves it little.
 fn baseline(held: u64, seen: u64) -> u64 {
-    if held == 0 || seen <= held { seen } else { held + (seen - held) / 8 }
+    // Safety: settings are stable for this entire hook.
+    let divisor = unsafe { SETTINGS.fields[0].value as u64 };
+    if held == 0 || seen <= held { seen } else { held + (seen - held) / divisor }
 }
 
 /// Deadline aging gives the oldest overdue work a turn after one measured
@@ -23,12 +36,14 @@ pub fn choose(schedule: &mut Schedule) {
     // Safety: the owner hands `len` live contenders for the call's duration.
     let all = unsafe { core::slice::from_raw_parts_mut(schedule.contenders, schedule.len as usize) };
     let now = schedule.now;
+    // Safety: the owner publishes settings only between calls.
+    let aging_steps = unsafe { SETTINGS.fields[1].value as u64 };
     for c in all.iter_mut().filter(|c| c.observed != c.kept[1]) {
         c.kept = [baseline(c.kept[0], c.step_ns), c.observed];
     }
     let due = |at: u64| (at != 0).then_some(at);
     let aged = all.iter().filter(|c| {
-        c.ready != 0 && due(c.due_first).is_some_and(|due| due < now && now - due >= c.kept[0])
+        c.ready != 0 && due(c.due_first).is_some_and(|due| due < now && now - due >= c.kept[0].saturating_mul(aging_steps))
     }).min_by_key(|c| (c.due_first, c.id)).map(|c| (c.id, c.channel));
     for at in 0..all.len() {
         let mine = all[at];

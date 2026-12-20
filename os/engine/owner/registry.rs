@@ -25,7 +25,7 @@ struct Entry {
     ready: bool,
     instance: MaybeUninit<Instance<'static>>,
 }
-/// Class and VRAM intent borrowed alongside the same entry's Instance.
+/// Class and memory-share intent borrowed alongside the same entry's Instance.
 pub struct Metadata {
     pub class: crate::engine::policy::schedule::Class,
     /// This Instance's VRAM share, the table a policy writes (0: none).
@@ -33,6 +33,10 @@ pub struct Metadata {
     /// Whether the operator set `vram_share`, through creation or the
     /// control route: then the policy leaves it.
     pub vram_share_set: bool,
+    /// RAM ledger target in bytes. Live allocations still keep their backing.
+    pub ram_share: u64,
+    /// An explicit target survives an automatic share publication.
+    pub ram_share_set: bool,
 }
 impl Metadata {
     /// Publish a policy share without overwriting the operator's intent.
@@ -171,6 +175,8 @@ pub unsafe fn prepare(
     addr_of_mut!((*p).metadata.class).write(crate::engine::policy::schedule::Class::default());
     addr_of_mut!((*p).metadata.vram_share).write(0);
     addr_of_mut!((*p).metadata.vram_share_set).write(false);
+    addr_of_mut!((*p).metadata.ram_share).write(0);
+    addr_of_mut!((*p).metadata.ram_share_set).write(false);
     addr_of_mut!((*p).ready).write(false);
     addr_of_mut!(NEXT).write(id);
     let prepared = (|| {

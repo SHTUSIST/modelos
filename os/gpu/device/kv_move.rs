@@ -36,7 +36,7 @@ impl BlockMove {
         instance: u64, source: &'static Mapping, tier: Tier, pool: &'static copy::Pool<'static>,
     ) -> Result<Option<Box<Self>>> {
         let lease = pool.take(false);
-        if lease.is_none() && pool.table.independent { return Ok(None) }
+        if lease.is_none() && pool.independent() { return Ok(None) }
         let plan = match objects::with_memory(|m| m.begin_mapped_move(source.owner(), tier)) {
             Ok(plan) => plan,
             Err(error) => {

@@ -17,18 +17,20 @@ pub(crate) struct Copies {
     pub(super) clear_lease: Option<Lease<'static>>,
     pub(super) block: Option<Box<crate::gpu::device::kv_move::BlockMove>>,
     pub(super) block_request: Option<u64>,
-    block_at: u64,
+    // Remember observation time, so a shorter half-life also shortens an
+    // existing wait. An absolute deadline can outlive a restored setting.
+    last_scan: Option<u64>,
 }
 impl Copies {
     pub(super) fn new() -> Self {
         Self {
-            pool: Box::new(Pool::new(crate::gpu::copy::Table::configured())),
+            pool: Box::new(Pool::serving()),
             pending: Vec::new(),
             clear: None,
             clear_lease: None,
             block: None,
             block_request: None,
-            block_at: 0,
+            last_scan: None,
         }
     }
     /// # Safety
@@ -113,10 +115,12 @@ impl Copies {
     ) -> Result<bool> {
         if self.block.is_some() { return Ok(false) }
         let now = crate::platform::envelope::now_ns();
-        let kv = now >= self.block_at && !cfg!(feature = "no-counter-placement");
+        let kv = crate::tuning::KV_PLACEMENT.get() == 1 && self.last_scan.is_none_or(|last| {
+            now.saturating_sub(last) >= crate::memory::access::half_life_ns()
+        });
         if self.block_request.is_none() {
             self.block_request = images.block_placement(None, kv).map(|row| row.0);
-            if kv { self.block_at = now.saturating_add(crate::memory::access::HALF_LIFE_NS); }
+            if kv { self.last_scan = Some(now); }
         }
         let Some(id) = self.block_request else { return Ok(false) };
         let instance = crate::engine::owner::registry::get(id)?;
@@ -126,7 +130,7 @@ impl Copies {
             || instance.engine.native.as_ref().is_some_and(|native| !native.is_idle()) { return Ok(false) }
         // Only this fenced publication consumes the table. Samples observed
         // while the predecessor drained can change both heat and the choice.
-        let Some((_, mapping, tier)) = images.block_placement(Some(id), !cfg!(feature = "no-counter-placement")) else {
+        let Some((_, mapping, tier)) = images.block_placement(Some(id), crate::tuning::KV_PLACEMENT.get() == 1) else {
             instance.kv_placement = false;
             self.block_request = None;
             return Ok(false);
@@ -136,7 +140,7 @@ impl Copies {
         unsafe { crate::platform::objects::with_memory(|memory| memory.act_for(previous)) };
         self.block_request = None;
         match result {
-            Ok(Some(block)) => { self.block = Some(block); self.block_at = now; Ok(true) }
+            Ok(Some(block)) => { self.block = Some(block); self.last_scan = None; Ok(true) }
             Ok(None) => { instance.kv_placement = false; Ok(false) }
             Err(error) => { instance.kv_placement = false; Err(error) }
         }

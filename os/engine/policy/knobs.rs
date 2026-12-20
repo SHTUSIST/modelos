@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Validate an optional tuning export once per mapping. The control path
 //! stages scalar values against an owner-held copy of the validated schema.
-use super::abi::tuning::{Parameter, Registration, MAX_PARAMETERS, SYMBOL};
+use super::abi::tuning::{self, Parameter, Registration, EXTENDED_PARAMETERS};
 use crate::{Error, Result};
 use alloc::boxed::Box;
 use core::{mem::size_of, ptr};
@@ -52,11 +52,13 @@ fn validate(fields: &[Parameter]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) type Patch = [Option<i64>; MAX_PARAMETERS];
+pub(crate) type Patch = [Option<i64>; EXTENDED_PARAMETERS];
 
 pub(crate) struct Knobs {
     fields: Box<[Parameter]>,
-    registration: *mut Registration,
+    slots: *mut Parameter,
+    start: usize,
+    bytes: usize,
 }
 
 impl Knobs {
@@ -64,12 +66,25 @@ impl Knobs {
     /// The trusted object implements the versioned export contract. The owner
     /// keeps this mapping live until its Knobs are replaced or dropped and
     /// serializes all writes with calls into the object.
-    pub(super) unsafe fn load(object: &RelocatedDylib<'static>) -> Result<Self> {
-        let Some(symbol) = object.get::<super::abi::tuning::Export>(SYMBOL) else {
-            return Ok(Self { fields: Box::default(), registration: ptr::null_mut() });
+    pub(super) unsafe fn load(object: &RelocatedDylib<'static>, export: &str) -> Result<Self> {
+        let extended = match export {
+            tuning::SYMBOL => tuning::EXTENDED_SYMBOL,
+            tuning::SCHEDULE_SYMBOL => tuning::EXTENDED_SCHEDULE_SYMBOL,
+            _ => return Err(Error::Invalid),
         };
-        let data = symbol();
-        let bytes = size_of::<Registration>();
+        if let Some(symbol) = object.get::<tuning::Export<EXTENDED_PARAMETERS>>(extended) {
+            return Self::register(object, symbol());
+        }
+        if let Some(symbol) = object.get::<tuning::Export>(export) {
+            return Self::register(object, symbol());
+        }
+        Ok(Self { fields: Box::default(), slots: ptr::null_mut(), start: 0, bytes: 0 })
+    }
+
+    unsafe fn register<const N: usize>(
+        object: &RelocatedDylib<'static>, data: *mut Registration<N>,
+    ) -> Result<Self> {
+        let bytes = size_of::<Registration<N>>();
         if !data.is_aligned() || !writable(object, data as usize, bytes) {
             return Err(Error::Invalid);
         }
@@ -77,15 +92,17 @@ impl Knobs {
         if registration.bytes as usize != bytes { return Err(Error::Invalid); }
         let fields = registration.fields.get(..registration.count as usize).ok_or(Error::Invalid)?;
         validate(fields)?;
-        Ok(Self { fields: fields.into(), registration: data })
+        Ok(Self {
+            fields: fields.into(), slots: ptr::addr_of_mut!((*data).fields).cast(),
+            start: data as usize, bytes,
+        })
     }
 
     /// A policy must keep mutable migration state disjoint from tuning.
     /// The caller already checked that the state range lies in its mapping.
     pub(super) fn overlaps(&self, address: usize, bytes: usize) -> bool {
-        let start = self.registration as usize;
-        !self.registration.is_null() && address < start + size_of::<Registration>()
-            && start < address.saturating_add(bytes)
+        self.bytes != 0 && address < self.start + self.bytes
+            && self.start < address.saturating_add(bytes)
     }
 
     pub(crate) fn fields(&self) -> &[Parameter] {
@@ -109,7 +126,7 @@ impl Knobs {
             if let Some(value) = patch[i] {
                 field.value = value;
                 // Safety: all slots are inline, in the checked writable export.
-                unsafe { ptr::addr_of_mut!((*self.registration).fields[i].value).write(value) };
+                unsafe { ptr::addr_of_mut!((*self.slots.add(i)).value).write(value) };
             }
         }
     }
@@ -117,7 +134,7 @@ impl Knobs {
     /// Rebinding the same object keeps its settings, never its old pointers.
     pub(super) fn copy_from(&mut self, previous: &Self) -> Result<()> {
         if self.fields.len() != previous.fields.len() { return Err(Error::Invalid); }
-        let mut patch = [None; MAX_PARAMETERS];
+        let mut patch = [None; EXTENDED_PARAMETERS];
         for (i, (new, old)) in self.fields.iter().zip(previous.fields()).enumerate() {
             if (Parameter { value: old.value, ..*new }) != *old { return Err(Error::Invalid); }
             patch[i] = Some(old.value);

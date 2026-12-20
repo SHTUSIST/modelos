@@ -295,7 +295,7 @@ pub unsafe fn pass_once(live: &mut Live, now: u64) -> bool {
 /// Each connection retains the original parser's full head/body capacity.
 pub const INPUT_BYTES: usize = crate::server::http::HEAD_BYTES + crate::server::http::BODY_BYTES;
 /// What the stage buffers for one connection's frames.
-pub const OUTPUT_BYTES: usize = 8 << 10;
+pub const OUTPUT_BYTES: usize = 32 << 10;
 
 /// The serving stage: accept, read, admit.
 #[cfg(all(feature = "kernel", not(test)))]
@@ -337,7 +337,7 @@ fn serve(live: &mut Live, now: u64) -> bool {
     moved += crate::server::serve::cancel_gone(connections, |instance, session| unsafe {
         crate::engine::owner::registry::get(instance)?.cancel_session(session)
     });
-    moved += crate::server::serve::reply_with_handoff(connections, output, Some(&mut live.engine.handoff)).unwrap_or(0);
+    moved += crate::server::serve::reply_with_engine(connections, output, &mut live.engine).unwrap_or(0);
     if live.engine.handoff.blocks() { return moved != 0; }
     // A growth nothing could make room for ends its largest waiting request.
     moved += end_refused(connections);

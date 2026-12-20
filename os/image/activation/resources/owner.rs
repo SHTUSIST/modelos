@@ -1018,7 +1018,7 @@ impl<'c> Resources<'c> {
             let ram = asks.room_asks().filter(|(tier, _)| *tier == Tier::Ram)
                 .map(|(_, ask)| ask.bytes).sum::<u64>();
             let room = objects::with_memory(|m|
-                m.cache_room(code.instance, memory::tier::POOL_RESERVE, 0)).saturating_sub(ram);
+                m.cache_room(code.instance, crate::tuning::POOL_RESERVE.get() as u64, 0)).saturating_sub(ram);
             let room = if model.ram_tier().is_some_and(|tier| tier.ready()) { 0 } else { room };
             if let Some(experts) = model.expert_requirements(room)? {
                 asks.expert = Some(experts);
@@ -1247,7 +1247,7 @@ impl<'c> Resources<'c> {
     pub(crate) unsafe fn expert_room(&self) -> u64 {
         let held = self.model.ram_tier().map_or(0, |tier|
             (0..POOL_BACKINGS).filter_map(|i| tier.chunk(i)).map(|(_, bytes)| bytes).sum());
-        objects::with_memory(|m| m.cache_room(self.instance, memory::tier::POOL_RESERVE, held))
+        objects::with_memory(|m| m.cache_room(self.instance, crate::tuning::POOL_RESERVE.get() as u64, held))
     }
     /// Whether a peer's duplicate staging would enable cache slots which
     /// physical free RAM cannot yet supply. Ordinary sizing stays physical.
@@ -1256,7 +1256,7 @@ impl<'c> Resources<'c> {
         let Some(tier) = self.model.ram_tier().filter(|tier| tier.ready()) else { return Ok(false) };
         let held = (0..POOL_BACKINGS).filter_map(|i| tier.chunk(i)).map(|(_, bytes)| bytes).sum();
         let room = objects::with_memory(|m|
-            m.cache_room_after_reclaim(self.instance, memory::tier::POOL_RESERVE, held, reclaimable));
+            m.cache_room_after_reclaim(self.instance, crate::tuning::POOL_RESERVE.get() as u64, held, reclaimable));
         let Some(grant) = self.model.expert_requirements(room)? else { return Ok(false) };
         let physical = self.model.expert_requirements(self.expert_room())?.map_or(tier.slots(), |g| g.slots);
         Ok(grant.slots > tier.slots().max(physical))

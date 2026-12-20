@@ -77,6 +77,9 @@ pub const VRAM_RECLAIM: [Reclaim; 1] = [Reclaim::IdleNeighbour];
 /// The table `request_room` reads for `tier`.
 pub fn reclaim_order(tier: crate::memory::Tier) -> &'static [Reclaim] {
     match tier {
+        crate::memory::Tier::Ram if crate::tuning::RECLAIM.get() == 2 => &[
+            Reclaim::PoolSurplus, Reclaim::SavedPrefixes, Reclaim::IdleNeighbour,
+        ],
         crate::memory::Tier::Ram => &RAM_RECLAIM,
         _ => &VRAM_RECLAIM,
     }
@@ -197,6 +200,26 @@ pub struct Claim {
 /// Shares round down, so less than one byte per Instance stays undivided.
 /// The RAM budget divides RAM by the same rule (`Retained::write_shares`).
 pub fn divide<'a, 'b>(device: u64, claims: impl Clone + IntoIterator<Item = &'a Claim>, shares: impl IntoIterator<Item = &'b mut u64>) {
+    split(device, claims, shares, false);
+}
+
+/// Select the tier's surplus split without changing a floor or an explicit grant.
+pub fn divide_tier<'a, 'b>(
+    tier: crate::memory::Tier, device: u64,
+    claims: impl Clone + IntoIterator<Item = &'a Claim>, shares: impl IntoIterator<Item = &'b mut u64>,
+) {
+    let equal = match tier {
+        crate::memory::Tier::Ram => crate::tuning::RAM.get() == 2,
+        crate::memory::Tier::Vram => crate::tuning::VRAM.get() == 2,
+        _ => false,
+    };
+    split(device, claims, shares, equal);
+}
+
+fn split<'a, 'b>(
+    device: u64, claims: impl Clone + IntoIterator<Item = &'a Claim>,
+    shares: impl IntoIterator<Item = &'b mut u64>, equal: bool,
+) {
     let (fixed, floors, top, count) = claims.clone().into_iter().fold(
         (0u64, 0u64, 0u128, 0u128),
         |(fixed, floors, top, count), c| match c.fixed {
@@ -213,7 +236,7 @@ pub fn divide<'a, 'b>(device: u64, claims: impl Clone + IntoIterator<Item = &'a 
         *share = match c.fixed {
             Some(bytes) => bytes,
             None => {
-                let part = if total == 0 {
+                let part = if equal || total == 0 {
                     rest / count
                 } else {
                     rest * weight(c) / total

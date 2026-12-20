@@ -107,6 +107,12 @@ pub(crate) fn exclusive(slots: usize) -> std::sync::MutexGuard<'static, ()> {
     guard
 }
 
+fn client_interface(nic: &mut ClientNic) -> Interface {
+    let config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into());
+    let mut iface = Interface::new(config, nic, instant(0));
+    iface.update_ip_addrs(|ips| ips.push(IpCidr::new(Ipv4Address::new(10, 0, 2, 2).into(), 24)).unwrap());
+    iface
+}
 /// A client over the frame link, for serving tests: it
 /// holds the stack, connects sockets to it and moves bytes both ways.
 pub(crate) struct Peer {
@@ -122,15 +128,7 @@ impl Peer {
     pub(crate) fn new(slots: usize) -> Self {
         let _stack = exclusive(slots);
         let mut nic = ClientNic;
-        let mut iface = Interface::new(
-            Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into()),
-            &mut nic,
-            instant(0),
-        );
-        iface.update_ip_addrs(|ips| {
-            ips.push(IpCidr::new(Ipv4Address::new(10, 0, 2, 2).into(), 24))
-                .unwrap()
-        });
+        let iface = client_interface(&mut nic);
         Self {
             _stack,
             nic,
@@ -168,27 +166,23 @@ impl Peer {
             tcp::SocketBuffer::new(vec![0; 65536]),
             tcp::SocketBuffer::new(vec![0; 65536]),
         );
-        socket
-            .connect(
-                self.iface.context(),
-                (Ipv4Address::new(10, 0, 2, 15), 8000),
-                10000 + self.handles.len() as u16,
-            )
-            .unwrap();
+        let remote = (Ipv4Address::new(10, 0, 2, 15), 8000);
+        socket.connect(self.iface.context(), remote, 10000 + self.handles.len() as u16).unwrap();
         let handle = self.sockets.add(socket);
         self.handles.push(handle);
         self.received.push(Vec::new());
         self.pump();
-        assert_eq!(
-            self.sockets.get::<tcp::Socket>(handle).state(),
-            tcp::State::Established
-        );
+        assert_eq!(self.sockets.get::<tcp::Socket>(handle).state(), tcp::State::Established);
         self.handles.len() - 1
     }
     /// A dialed client the server has accepted, with its server-side index.
     pub(crate) fn connect(&mut self) -> (usize, u32) {
         let client = self.dial();
         (client, unsafe { accept() }.expect("the server accepts"))
+    }
+    pub(crate) fn tcp_options(&self, index: u32) -> (bool, Option<u64>, tcp::CongestionControl) {
+        let socket = unsafe { owned(index) }.unwrap();
+        (socket.nagle_enabled(), socket.ack_delay().map(|d| d.total_millis()), socket.congestion_control())
     }
     pub(crate) fn send(&mut self, client: usize, bytes: &[u8]) {
         let socket = self.sockets.get_mut::<tcp::Socket>(self.handles[client]);
@@ -211,9 +205,7 @@ impl Peer {
     }
     /// The client resets its connection.
     pub(crate) fn abort(&mut self, client: usize) {
-        self.sockets
-            .get_mut::<tcp::Socket>(self.handles[client])
-            .abort();
+        self.sockets.get_mut::<tcp::Socket>(self.handles[client]).abort();
         self.pump();
     }
 }
@@ -225,15 +217,7 @@ fn full_listener_defers_syn_without_resetting_existing_connections() {
     let mut now = 0;
     let _stack = exclusive(SLOTS);
     let mut nic = ClientNic;
-    let mut iface = Interface::new(
-        Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into()),
-        &mut nic,
-        instant(now),
-    );
-    iface.update_ip_addrs(|ips| {
-        ips.push(IpCidr::new(Ipv4Address::new(10, 0, 2, 2).into(), 24))
-            .unwrap()
-    });
+    let mut iface = client_interface(&mut nic);
     let mut sockets = SocketSet::new(Vec::new());
     let mut handles = Vec::new();
     let mut accepted = Vec::new();
@@ -241,13 +225,7 @@ fn full_listener_defers_syn_without_resetting_existing_connections() {
         let rx = vec![0; RX];
         let tx = vec![0; TX];
         let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
-        socket
-            .connect(
-                iface.context(),
-                (Ipv4Address::new(10, 0, 2, 15), 8000),
-                10000 + i as u16,
-            )
-            .unwrap();
+        socket.connect(iface.context(), (Ipv4Address::new(10, 0, 2, 15), 8000), 10000 + i as u16).unwrap();
         sockets.add(socket)
     };
     for i in 0..SLOTS {
@@ -259,10 +237,7 @@ fn full_listener_defers_syn_without_resetting_existing_connections() {
                 break;
             }
         }
-        assert_eq!(
-            sockets.get::<tcp::Socket>(h).state(),
-            tcp::State::Established
-        );
+        assert_eq!(sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
         for _ in 0..3 {
             pump(&mut iface, &mut nic, &mut sockets, &mut now);
         }
@@ -375,14 +350,8 @@ fn full_listener_defers_syn_without_resetting_existing_connections() {
         pump(&mut iface, &mut nic, &mut sockets, &mut now);
     }
     assert!(unsafe { accept() }.is_some());
-    assert_eq!(
-        sockets.get::<tcp::Socket>(handles[4]).state(),
-        tcp::State::Established
-    );
-    assert_eq!(
-        sockets.get::<tcp::Socket>(handles[3]).state(),
-        tcp::State::Established
-    );
+    assert_eq!(sockets.get::<tcp::Socket>(handles[4]).state(), tcp::State::Established);
+    assert_eq!(sockets.get::<tcp::Socket>(handles[3]).state(), tcp::State::Established);
     // Socket 4 still has its original unread hello. Queue a response before
     // growing, then use both original endpoints afterwards.
     assert_eq!(unsafe { write(accepted[4], b"queued") }, Ok(6));
@@ -422,10 +391,7 @@ fn full_listener_defers_syn_without_resetting_existing_connections() {
                 break;
             }
         }
-        assert_eq!(
-            sockets.get::<tcp::Socket>(h).state(),
-            tcp::State::Established
-        );
+        assert_eq!(sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
         for _ in 0..3 {
             pump(&mut iface, &mut nic, &mut sockets, &mut now);
         }
@@ -434,10 +400,7 @@ fn full_listener_defers_syn_without_resetting_existing_connections() {
             "expanded storage accepts new sockets beyond the old count"
         );
     }
-    assert_eq!(
-        sockets.get::<tcp::Socket>(handles[4]).state(),
-        tcp::State::Established
-    );
+    assert_eq!(sockets.get::<tcp::Socket>(handles[4]).state(), tcp::State::Established);
 
     // Release the original fixture's live connections, then send many more
     // short HTTP sessions through the real server/transport/stack path. A
@@ -487,10 +450,7 @@ fn full_listener_defers_syn_without_resetting_existing_connections() {
         for _ in 0..20 {
             pump(&mut iface, &mut nic, &mut sockets, &mut now);
         }
-        assert_eq!(
-            sockets.get::<tcp::Socket>(h).state(),
-            tcp::State::Established
-        );
+        assert_eq!(sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
         let index = unsafe { accept() }.unwrap();
         sockets
             .get_mut::<tcp::Socket>(h)

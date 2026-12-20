@@ -35,14 +35,22 @@ impl Table {
 /// Entries follow the actual inherited channels; no model-sized queue bound.
 pub struct Pool<'a> {
     slots: UnsafeCell<Vec<Option<Taken<'a>>>>,
-    pub(crate) table: Table,
+    fixed: Option<Table>,
 }
 impl<'a> Pool<'a> {
     pub const fn new(table: Table) -> Self {
         Self {
             slots: UnsafeCell::new(Vec::new()),
-            table,
+            fixed: Some(table),
         }
+    }
+    /// Only the serving pool follows live policy. An explicitly supplied
+    /// Table remains a fixed contract for a separate pool.
+    pub(crate) const fn serving() -> Self {
+        Self { slots: UnsafeCell::new(Vec::new()), fixed: None }
+    }
+    pub(crate) fn independent(&self) -> bool {
+        self.fixed.map_or_else(|| crate::tuning::COPY.get() == 1, |table| table.independent)
     }
     /// # Safety
     /// The serialized owner retains this pool and every original mapping.
@@ -64,7 +72,7 @@ impl<'a> Pool<'a> {
     /// Serialized with every other pool user.
     pub unsafe fn saturated(&self) -> bool {
         let slots = &*self.slots.get();
-        self.table.independent && !slots.is_empty() && !slots.iter().flatten()
+        self.independent() && !slots.is_empty() && !slots.iter().flatten()
             .any(|t| t.channel.views() == 1 && !t.channel.in_flight())
     }
     /// The same checkout for a control's actual hardware requirements, such
@@ -76,7 +84,7 @@ impl<'a> Pool<'a> {
         control: bool,
         mut eligible: impl FnMut(&Taken<'a>) -> bool,
     ) -> Option<Lease<'a>> {
-        if !control && !self.table.independent {
+        if !control && !self.independent() {
             return None;
         }
         let slots = &mut *self.slots.get();

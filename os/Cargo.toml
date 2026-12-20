@@ -15,7 +15,7 @@ path = "lib.rs"
 # `engine::policy::loaded` (its own `Mmap` is ours, and nothing in it wants
 # `std` or a file system). Each is `no_std` with no allocation on these
 # paths.
-smoltcp = { version = "=0.12.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-tcp-reno"] }
+smoltcp = { version = "=0.12.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-tcp-reno", "socket-tcp-cubic"] }
 httparse = { version = "=1.10.1", default-features = false }
 object = { version = "=0.37.3", default-features = false, features = ["read_core", "elf", "unaligned"] }
 itoa = { version = "=1.0.15", default-features = false }

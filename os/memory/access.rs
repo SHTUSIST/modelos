@@ -10,9 +10,14 @@ use modelos_policy_abi::StateRow;
 /// colder one.
 pub const HALF_LIFE_NS: u64 = 1_000_000_000;
 
+/// Used for both observation decay and the owner's next placement scan.
+pub(crate) fn half_life_ns() -> u64 {
+    crate::tuning::HALF_LIFE.get() as u64 * 1_000_000
+}
+
 /// `heat` after `elapsed_ns` of owner time: halved once per whole half-life.
 pub fn decay(heat: u64, elapsed_ns: u64) -> u64 {
-    let halvings = elapsed_ns / HALF_LIFE_NS;
+    let halvings = elapsed_ns / half_life_ns();
     if halvings >= u64::from(u64::BITS) {
         0
     } else {

@@ -32,6 +32,29 @@ pub const MIN_MATCH: usize = 3;
 pub const MAX_MATCH: usize = 64;
 const WAYS: usize = 4;
 
+/// Learned statistics stay in DraftPolicy. Each hook takes one settings
+/// snapshot, so a policy change does not replace observations with defaults.
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub cost_alpha: f64,
+    pub token_alpha: f64,
+    pub decay: f64,
+    pub margin: f64,
+    pub confidence: f64,
+    pub probes: f64,
+    pub stale: f64,
+    pub prior: f64,
+    pub width: usize,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            cost_alpha: COST_ALPHA, token_alpha: TOK_ALPHA, decay: DECAY, margin: MARGIN,
+            confidence: 0.85, probes: PROBES, stale: STALE_ROUNDS, prior: PRIOR_N, width: MAX_T,
+        }
+    }
+}
+
 /// A round's window: its size (1 + drafts) and whether its drafts are the
 /// lookup's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,8 +114,11 @@ impl DraftPolicy {
     }
     /// The acceptance rate of lookup drafts whose match was about this long.
     pub fn lookup_rate(&self, matched: usize) -> f64 {
+        self.lookup_with(matched, PRIOR_N)
+    }
+    fn lookup_with(&self, matched: usize, prior: f64) -> f64 {
         let b = bucket(matched);
-        (self.ok[b] + PRIOR_N * PRIOR_Q[b]) / (self.ok[b] + self.bad[b] + PRIOR_N)
+        (self.ok[b] + prior * PRIOR_Q[b]) / (self.ok[b] + self.bad[b] + prior)
     }
     /// The measured round time of a window of `t` tokens, or one scaled
     /// from the measured sizes, each weighted by how often it was seen.
@@ -115,8 +141,8 @@ impl DraftPolicy {
             SHAPE[t]
         }
     }
-    fn stale(&self, t: usize) -> bool {
-        self.cost_n[t] > 0.0 && self.rounds - self.last[t] > STALE_ROUNDS
+    fn stale(&self, t: usize, horizon: f64) -> bool {
+        self.cost_n[t] > 0.0 && self.rounds - self.last[t] > horizon
     }
     fn mtp_tokens(&self, t: usize) -> f64 {
         if self.mtp_n[t] > 0.0 {
@@ -128,9 +154,14 @@ impl DraftPolicy {
     /// Select and write back the MTP window; `lookup_k` is the proposal length
     /// (0: none), `matched` its match length, `agrees` its first-token agreement.
     pub fn choose(&self, t_mtp: &mut usize, lookup_k: usize, matched: usize, agrees: bool) -> Pick {
+        self.choose_with(&Options::default(), t_mtp, lookup_k, matched, agrees)
+    }
+    /// Apply the active tuning snapshot to the next proposal.
+    pub fn choose_with(&self, options: &Options, t_mtp: &mut usize, lookup_k: usize, matched: usize, agrees: bool) -> Pick {
+        let width = self.max_t.min(options.width.max(1));
         let mut pick = Pick {
             lookup: false,
-            t: (*t_mtp).clamp(1, self.max_t),
+            t: (*t_mtp).clamp(1, width),
         };
         for t in 1..pick.t {
             if self.mtp_tokens(t) / self.cost_ms(t) > self.mtp_tokens(pick.t) / self.cost_ms(pick.t) {
@@ -142,10 +173,10 @@ impl DraftPolicy {
             return pick;
         }
         let base = self.mtp_tokens(pick.t) / self.cost_ms(pick.t);
-        let q = self.lookup_rate(matched);
+        let q = self.lookup_with(matched, options.prior);
         let (mut e, mut qi, mut best) = (1.0, 1.0, 0.0);
         let mut best_t = 0;
-        let widest = lookup_k.min(self.max_t - 1);
+        let widest = lookup_k.min(width - 1);
         for k in 1..=widest {
             qi *= q;
             e += qi;
@@ -156,19 +187,19 @@ impl DraftPolicy {
             }
         }
         let t_full = widest + 1;
-        if best_t > 0 && best > base * (1.0 + MARGIN) {
+        if best_t > 0 && best > base * (1.0 + options.margin) {
             pick.lookup = true;
             pick.t = best_t;
             // A wider size whose cost has gone stale is measured again, so
             // one slow stretch cannot price it out for good.
-            if best_t < t_full && q >= 0.85 && self.stale(t_full) {
+            if best_t < t_full && q >= options.confidence && self.stale(t_full, options.stale) {
                 pick.t = t_full;
             }
             return pick;
         }
         // A guessed cost can keep a size from ever being measured: the first
         // few times a confident lookup needs one not measured yet, it is tried.
-        if t_full > pick.t && (self.cost_n[t_full] < PROBES || self.stale(t_full)) && q >= 0.85 {
+        if t_full > pick.t && (self.cost_n[t_full] < options.probes || self.stale(t_full, options.stale)) && q >= options.confidence {
             pick.lookup = true;
             pick.t = t_full;
         }
@@ -184,10 +215,18 @@ impl DraftPolicy {
         matched: usize,
         round_ms: f64,
     ) {
+        self.observe_with(&Options::default(), lookup, t, accepted, matched, round_ms);
+    }
+
+    /// Retain the observations, weighting new samples by the current settings.
+    pub fn observe_with(
+        &mut self, options: &Options, lookup: bool, t: usize,
+        accepted: usize, matched: usize, round_ms: f64,
+    ) {
         let t = t.clamp(1, MAX_T);
         if round_ms > 0.0 {
             self.cost[t] = if self.cost_n[t] > 0.0 {
-                (1.0 - COST_ALPHA) * self.cost[t] + COST_ALPHA * round_ms
+                (1.0 - options.cost_alpha) * self.cost[t] + options.cost_alpha * round_ms
             } else {
                 round_ms
             };
@@ -197,12 +236,12 @@ impl DraftPolicy {
         self.rounds += 1.0;
         if lookup {
             let b = bucket(matched);
-            self.ok[b] = DECAY * self.ok[b] + accepted as f64;
-            self.bad[b] = DECAY * self.bad[b] + if accepted + 1 < t { 1.0 } else { 0.0 };
+            self.ok[b] = options.decay * self.ok[b] + accepted as f64;
+            self.bad[b] = options.decay * self.bad[b] + if accepted + 1 < t { 1.0 } else { 0.0 };
         } else {
             let got = accepted as f64 + 1.0;
             self.mtp_tok[t] = if self.mtp_n[t] > 0.0 {
-                (1.0 - TOK_ALPHA) * self.mtp_tok[t] + TOK_ALPHA * got
+                (1.0 - options.token_alpha) * self.mtp_tok[t] + options.token_alpha * got
             } else {
                 got
             };

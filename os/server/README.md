@@ -75,12 +75,12 @@ cancelled, and its socket is reset once they release.
 ## Joint runtime tuning
 
 An agent can read the complete numeric settings for one Instance and the
-shared I/O budgets with one GET. Send a subset to the same URL in one POST.
+shared I/O, admission, scheduler and memory settings with one GET. Send a subset to the same URL in one POST.
 
 ```sh
 url=http://guest:8000/modelos/control/tuning/7
 curl "$url"
-curl --data 'disk.read_lanes=2&net.ingress=8&policy=2&ram_keep=64' "$url"
+curl --data 'disk.read_lanes=2&net.ingress=8&policy=2&budget.ram=2&owner.pacing_divisor=4' "$url"
 ```
 
 Use a registered id from `/modelos/control/stats`. Omit `/7` for global
@@ -102,6 +102,35 @@ the settings before retrying.
 - `disk.read_lanes` caps pending logical reads per Image or weight reader.
   Hardware can supply fewer lanes. `net.ingress` and `net.egress` bound
   ingress packets and egress passes per TCP poll across all Instances.
+  `net.congestion` selects Reno (1) or CUBIC (2), `net.nagle` enables
+  Nagle's algorithm (1) or disables it (0), and `net.ack_delay_ms` sets
+  delayed ACKs (0 disables the delay). They apply to the next incoming
+  connection. Established streams keep their congestion state.
+- `gpu.copy` selects independent COPY loans (1) or the compute channel (2)
+  for new data transfers. An accepted loan drains normally, and privileged
+  control work retains its own eligibility checks. `kv.placement` enables
+  counter-based placement (1) or disables new KV moves (2). The observation
+  half-life also sets the interval before the next placement scan.
+- `admission.policy` orders pending requests by deadline (1) or connection
+  slot (2). `wake.policy` defers a parked model behind an earlier feasible
+  deadline (1) or requests its activation eagerly (2). The owner still
+  waits for resources and fences before placement.
+- `schedule.priority` lets the scheduler select High (1) or requests Low
+  for all compute lists (2). The owner retries a demotion while the GPU
+  is busy. Existing channels remain bound. Firmware preemption capability
+  is established at bootstrap.
+- `budget.ram` and `budget.vram` divide surplus by measured value (1) or
+  equally (2), after fixed grants and automatic floors. `ram_share` sets
+  a byte target at the next share publication. Zero leaves no RAM for
+  caches. Send `ram_auto=1` without a target to restore automatic sharing.
+  An explicit target never frees backing for active work.
+- `budget.pool_reserve_bytes` leaves RAM for other activations when sizing
+  an Expert pool. `reclaim.record_reserve` is the free Object count below
+  which idle neighbours may yield VRAM even within their share.
+- `reclaim.policy` tries idle prefixes (1) or pool surplus (2) first under
+  RAM pressure. Both try the other source before evicting an idle neighbour.
+  `kv.half_life_ms` controls the decay of observed KV heat on the next read.
+  `gpu.fault_batch` caps new fault events and queued GPU fault retries per owner pass.
 - `policy` selects 1 round-robin, 2 deadline or 3 round-robin with LRU.
   `class` selects 1 latency or 2 batch for scheduling and new bindings.
   Existing channels stay bound. `vram_share` sets a byte cap (0 uncapped)
@@ -137,7 +166,40 @@ The [sample](../policy-sample/src/lib.rs) registers two slots. For example,
 `policy.pcie=64&policy.eviction=2&net.ingress=8` chooses a PCIe share,
 random eviction and a network budget in one request.
 
-Each mapping owns up to eight signed 64-bit integer slots. Supply inclusive
+A trusted cross-Instance scheduler can export `mos_schedule_tuning_v1`
+with the same signature and table layout. Its `owner.*` settings appear
+on both tuning URLs. A staged replacement blocks writes to those settings
+until the trial resolves. A refusal preserves the incumbent parameters.
+The default scheduler uses `owner.pacing_divisor` (8) to damp longer
+Steps and `owner.aging_steps` (1) to age late work in measured Steps.
+
+The default Instance object exposes `policy.adapt_every` (decode windows),
+`policy.adapt_decay_pct` (percent of usage retained), `policy.adapt_candidate`
+(minimum usage), `policy.adapt_gain_pct` (hundredths of a usage count),
+`policy.swap_budget` (new swaps per round), `policy.swap_expiry` (rounds),
+`policy.pool_factor_pct` (PCIe estimator multiplier in hundredths) and
+`policy.draft_min_match` (matching tokens). The adaptive clock counts
+actual rounds across period changes. Its extra counter changes the default
+policy's private migration schema to version 2.
+
+The PCIe measurement window starts at the first eligible one-request
+observation after a change to `policy.pool_factor_pct` or any of the
+`policy.pcie_*` fields. `first_windows` and `next_windows` set the
+measurement intervals. `min_jobs` sets a sample floor, `idle_windows`
+stops an unproductive measurement and `updates` limits refinements.
+A new setting reopens a previously completed measurement.
+
+Under `policy.draft_*`, `width` caps the entire verification window
+(including the primary token), so 1 disables additional proposals.
+`cost_pct` and `token_pct` weight new latency and accepted-token samples.
+`decay_pct` retains a percentage of previous lookup observations.
+`margin_pct`, `confidence_pct`, `probes`, `stale` (rounds) and `prior`
+(pseudo-observations per match bucket) control the lookup decision.
+
+Version 1 provides eight signed 64-bit slots per mapping. To publish up to
+32 slots use `Registration<EXTENDED_PARAMETERS>` and export
+`mos_policy_tuning_v2` or `mos_schedule_tuning_v2` for the matching role.
+A v2 export takes precedence. Omitting both exports keeps settings private. Supply inclusive
 bounds or one to four labels with IDs starting at 1. Names (24 bytes) and
 labels (16 bytes) accept ASCII letters, digits, hyphens and underscores.
 The loader rejects malformed tables. Only the owner writes the value slots.

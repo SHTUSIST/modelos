@@ -18,6 +18,9 @@ and send queued bytes; `close` / `abort` release a slot.
 
 The [tuning endpoint](../server/README.md#joint-runtime-tuning) limits
 ingress and egress work independently on the next poll. Both default to 32.
+New connections use the selected Reno or CUBIC controller, Nagle setting
+and ACK delay. An idle listener refreshes before processing a SYN.
+An established connection keeps the settings it negotiated.
 
 ## Depends on
 

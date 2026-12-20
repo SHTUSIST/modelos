@@ -47,10 +47,6 @@ fn native_vram_claim(
     }
 }
 
-/// Free Object records below which the VRAM floor yields (`yield_idle`):
-/// about two Images' code, one record per module.
-const RECORD_RESERVE: usize = 64;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Down {
     Staging,
@@ -903,7 +899,7 @@ impl Retained {
                 floor: held.saturating_sub(instance.engine.prefix.ram_bytes())
                     .saturating_sub(owner.map_or(0, Resident::staging_bytes)),
                 value: budget::value(measured.in_ram(held)),
-                fixed: None,
+                fixed: metadata.ram_share_set.then_some(metadata.ram_share),
             }, native_vram_claim(
                 bounds.weights_device,
                 resident,
@@ -924,7 +920,11 @@ impl Retained {
         let divisible = objects::with_memory(|m| {
             m.stats(crate::memory::Tier::Ram).free_bytes.saturating_add(owned).saturating_sub(m.held())
         });
-        budget::divide(divisible, self.claims.iter().map(|c| &c[0]), self.ram_shares.iter_mut().map(|r| &mut r.1));
+        budget::divide_tier(crate::memory::Tier::Ram, divisible, self.claims.iter().map(|c| &c[0]), self.ram_shares.iter_mut().map(|r| &mut r.1));
+        for ((_, metadata, _), &(_, bytes)) in registry::entries()
+            .filter(|(_, _, i)| i.as_ref().is_some_and(|i| i.state() != crate::InstanceState::Retired)).zip(&self.ram_shares) {
+            metadata.ram_share = bytes;
+        }
         self.ram_shares = objects::with_memory(|m| {
             for (&(id, share), claim) in self.ram_shares.iter().zip(&self.claims) {
                 let old = m.ram_share(id);
@@ -938,7 +938,7 @@ impl Retained {
         });
         let device = objects::with_memory(|m| m.stats(crate::memory::Tier::Vram).total_bytes);
         self.ram_shares.resize(self.claims.len(), (0, 0));
-        budget::divide(device, self.claims.iter().map(|c| &c[1]), self.ram_shares.iter_mut().map(|r| &mut r.1));
+        budget::divide_tier(crate::memory::Tier::Vram, device, self.claims.iter().map(|c| &c[1]), self.ram_shares.iter_mut().map(|r| &mut r.1));
         for ((info, metadata, _), &(_, bytes)) in registry::entries()
             .filter(|(_, _, i)| i.as_ref().is_some_and(|i| i.state() != crate::InstanceState::Retired)).zip(&self.ram_shares) {
             metadata.write_policy_vram_share(if self.slots.iter().any(|o| o.instance == info.id && o.resources.is_some()) { bytes } else { 0 });
@@ -962,7 +962,7 @@ impl Retained {
         }
         let began = crate::platform::envelope::now_ns();
         let (mut placed, mut count) = (0u64, 0u64);
-        for _ in 0..self.faults.len().min(crate::gpu::device::events::PER_PASS) {
+        for _ in 0..self.faults.len().min(crate::tuning::FAULT_BATCH.get()) {
             let (fault, binding) = self.faults.pop_front().unwrap();
             let Some(owner) = self.slots.iter_mut().find(|o| o.suspended.is_none()
                 && o.resources.as_ref().is_some_and(|r| r.access_channel(&binding))) else {
@@ -1175,7 +1175,7 @@ impl Retained {
         // VRAM, and no in-share Instance parked (ROLE_NATIVE_CODE_WAIT tier=1
         // records=0x19, bench-rq1-count-12-modelos-1795870456823848527).
         let records_short =
-            crate::platform::objects::with_memory(|m| m.occupancy().1) < RECORD_RESERVE;
+            crate::platform::objects::with_memory(|m| m.occupancy().1) < crate::tuning::RECORD_RESERVE.get();
         let candidate = |index, owner: &Resident| {
             if (owner.suspended.is_some() && (tier != crate::memory::Tier::Ram || !owner.suspended_ram_donor())) || owner.instance == exclude
                 || owner.operation.is_some()

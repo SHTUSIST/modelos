@@ -315,6 +315,20 @@ pub unsafe fn grow(slots: usize) -> Result<()> {
     ensure_listener(s);
     Ok(())
 }
+/// Configure only a fresh socket or an idle listener. Resetting the
+/// congestion controller on an established socket would lose its window.
+pub(crate) fn configure_tcp(socket: &mut tcp::Socket<'_>) {
+    let algorithm = if crate::tuning::CONGESTION.get() == 1 {
+        tcp::CongestionControl::Reno
+    } else {
+        tcp::CongestionControl::Cubic
+    };
+    if socket.congestion_control() != algorithm { socket.set_congestion_control(algorithm); }
+    socket.set_nagle_enabled(crate::tuning::NAGLE.get() != 0);
+    let delay = crate::tuning::ACK_DELAY.get();
+    socket.set_ack_delay((delay != 0).then(|| smoltcp::time::Duration::from_millis(delay as u64)));
+}
+
 // Keep only one actual listening TCP state, replenished after each SYN.
 // SocketSet has fixed storage but unused entries stay EMPTY; only live
 // connections and the one listener take TCP dispatch work.
@@ -343,9 +357,7 @@ unsafe fn ensure_listener(s: &mut Stack) {
         return;
     };
     let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
-    socket.set_congestion_control(tcp::CongestionControl::Reno);
-    socket.set_nagle_enabled(false);
-    socket.set_ack_delay(None);
+    configure_tcp(&mut socket);
     // The owner bounds header/body reads. An admitted Request may prefill
     // for longer than a network-idle interval; its Step fences own lifetime.
     socket.set_timeout(None);
@@ -364,6 +376,12 @@ pub unsafe fn poll(now: u64) -> Result<()> {
         return Err(Error::Engine);
     }
     s.now = now;
+    // The listener may predate a tuning transaction. Refresh before the
+    // next SYN, without changing in-progress handshakes or accepted streams.
+    if let Some(handle) = s.listener.and_then(|i| s.handles[i]) {
+        let listener = s.sockets.get_mut::<tcp::Socket>(handle);
+        if listener.is_listening() { configure_tcp(listener); }
+    }
     unsafe { device::poll() };
     // Upstream's poll() drains until empty. Use bounded ingress/egress passes
     // so a flood cannot prevent Step progress or HTTP admission in the owner.

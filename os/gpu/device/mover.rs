@@ -144,7 +144,7 @@ impl<'a, 'c, D: BorrowMut<GpuDevice<'a, 'c>>> Device for Mover<'a, 'c, D> {
         }
         // A denied lease retries without reading operands or rebuilding commands.
         let loan = self.pool.and_then(|pool| unsafe { pool.take(false) });
-        if loan.is_none() && self.pool.is_some_and(|pool| pool.table.independent) { return Ok(Posted::Busy); }
+        if loan.is_none() && self.pool.is_some_and(|pool| pool.independent()) { return Ok(Posted::Busy); }
         // The Step's producer dependency fenced before post reads this list.
         let list = unsafe { core::slice::from_raw_parts(list as *const CopyOperands, count as usize) };
         let copies = list.iter().map(|copy| copy.with_release(self.release, 1));

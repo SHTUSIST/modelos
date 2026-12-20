@@ -7,7 +7,15 @@
 //! separate from any state the policy migrates on replacement.
 
 pub const SYMBOL: &str = "mos_policy_tuning_v1";
-pub type Export = extern "C" fn() -> *mut Registration;
+/// A separate export lets one object serve both roles without advertising
+/// Instance-only fields on its scheduler mapping or vice versa.
+pub const SCHEDULE_SYMBOL: &str = "mos_schedule_tuning_v1";
+/// Version 2 enlarges the inline table. A loader prefers the matching v2
+/// export and continues to accept original 8-slot v1 objects unchanged.
+pub const EXTENDED_SYMBOL: &str = "mos_policy_tuning_v2";
+pub const EXTENDED_SCHEDULE_SYMBOL: &str = "mos_schedule_tuning_v2";
+pub const EXTENDED_PARAMETERS: usize = 32;
+pub type Export<const N: usize = MAX_PARAMETERS> = extern "C" fn() -> *mut Registration<N>;
 pub const MAX_PARAMETERS: usize = 8;
 
 /// Strings are ASCII letters, digits, '-' or '_', zero-padded to their
@@ -50,20 +58,20 @@ impl Parameter {
 }
 
 /// Fixed layout with no relocatable pointers. Only the first `count`
-/// entries are exposed as `policy.<name>` on the Instance tuning route.
+/// entries are exposed as `policy.<name>` for an Instance or `owner.<name>` for the scheduler.
 #[repr(C)]
-pub struct Registration {
+pub struct Registration<const N: usize = MAX_PARAMETERS> {
     pub bytes: u32,
     pub count: u32,
-    pub fields: [Parameter; MAX_PARAMETERS],
+    pub fields: [Parameter; N],
 }
 
-impl Registration {
+impl<const N: usize> Registration<N> {
     pub const fn new(fields: &[Parameter]) -> Self {
         let mut registration = Self {
             bytes: core::mem::size_of::<Self>() as u32,
             count: fields.len() as u32,
-            fields: [Parameter::integer("", 0, 0, 0); MAX_PARAMETERS],
+            fields: [Parameter::integer("", 0, 0, 0); N],
         };
         let mut i = 0;
         while i < fields.len() {

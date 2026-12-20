@@ -120,7 +120,7 @@ impl Events {
                         self.reported = true;
                         crate::log::note(b"ROLE_GPU_EVENTS fault_ring_live", &[]);
                     }
-                    for _ in 0..PER_PASS {
+                    for _ in 0..crate::tuning::FAULT_BATCH.get() {
                         match faults.poll(port) {
                             Ok(Some(fault)) => {
                                 self.counts.faults += 1;

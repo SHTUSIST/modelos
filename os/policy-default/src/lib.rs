@@ -33,6 +33,7 @@ pub mod pcie;
 pub mod schedule;
 
 use core::cell::UnsafeCell;
+use modelos_policy_abi::tuning::{Parameter, Registration, EXTENDED_PARAMETERS};
 use modelos_policy_abi::{
     Context, Counters, Drafts, Join, Placement, Plan, Swaps, Tier, HOOK_DRAFT, HOOK_PLACEMENT, HOOK_PLAN, HOOK_ROUTE,
     HOOK_SCHEDULE, HOOK_TIER, HOOK_JOIN, JOIN_BITS, OK, SWAPS,
@@ -56,6 +57,50 @@ pub static mos_policy_hooks: u32 = HOOK_PLACEMENT | HOOK_TIER | HOOK_DRAFT | HOO
 #[no_mangle]
 pub static mos_schedule_state_version: u32 = 1;
 
+/// Per-mapping scalars live outside the migrated observations. The owner
+/// validates the complete patch before editing the value slots between hooks.
+macro_rules! parameters {
+    ($($id:ident => $field:expr,)+) => {
+        enum Setting { $($id,)+ }
+        static mut SETTINGS: Registration<EXTENDED_PARAMETERS> = Registration::new(&[$($field,)+]);
+    };
+}
+parameters! {
+    AdaptEvery => Parameter::integer("adapt_every", adapt::EVERY as i64, 1, 65535),
+    AdaptDecay => Parameter::integer("adapt_decay_pct", (adapt::DECAY * 100.0) as i64, 0, 100),
+    AdaptCandidate => Parameter::integer("adapt_candidate", adapt::CANDIDATE as i64, 1, 65535),
+    AdaptGain => Parameter::integer("adapt_gain_pct", (adapt::MIN_GAIN * 100.0) as i64, 1, 65535),
+    SwapBudget => Parameter::integer("swap_budget", SWAPS as i64, 1, SWAPS as i64),
+    SwapExpiry => Parameter::integer("swap_expiry", 8, 1, 65535),
+    PoolFactor => Parameter::integer("pool_factor_pct", 185, 1, 65535),
+    PcieFirst => Parameter::integer("pcie_first_windows", 48, 1, 65535),
+    PcieNext => Parameter::integer("pcie_next_windows", 96, 1, 65535),
+    PcieMinJobs => Parameter::integer("pcie_min_jobs", 300, 1, 65535),
+    PcieIdle => Parameter::integer("pcie_idle_windows", 2000, 1, 65535),
+    PcieUpdates => Parameter::integer("pcie_updates", 3, 1, 65535),
+    DraftCost => Parameter::integer("draft_cost_pct", 10, 1, 100),
+    DraftTokens => Parameter::integer("draft_token_pct", 5, 1, 100),
+    DraftDecay => Parameter::integer("draft_decay_pct", 97, 0, 100),
+    DraftMargin => Parameter::integer("draft_margin_pct", 3, 0, 100),
+    DraftConfidence => Parameter::integer("draft_confidence_pct", 85, 0, 100),
+    DraftProbes => Parameter::integer("draft_probes", 3, 0, 65535),
+    DraftStale => Parameter::integer("draft_stale", 300, 1, 65535),
+    DraftPrior => Parameter::integer("draft_prior", 4, 1, 65535),
+    DraftWidth => Parameter::integer("draft_width", draft::MAX_T as i64, 1, draft::MAX_T as i64),
+    DraftMinMatch => Parameter::integer("draft_min_match", draft::MIN_MATCH as i64, draft::MIN_MATCH as i64, draft::MAX_MATCH as i64),
+}
+
+/// Expose this Instance's adaptive tier, link and draft policy parameters.
+#[no_mangle]
+pub extern "C" fn mos_policy_tuning_v2() -> *mut Registration<EXTENDED_PARAMETERS> {
+    core::ptr::addr_of_mut!(SETTINGS)
+}
+
+fn setting(index: Setting) -> u32 {
+    // Safety: the single owner serializes settings publication and hooks.
+    unsafe { SETTINGS.fields[index as usize].value as u32 }
+}
+
 /// What the object keeps between rounds: `PcieAuto` and the windows it has
 /// read, the decode windows the adaptive tier has counted, and the draft
 /// policy's learned costs.
@@ -63,6 +108,8 @@ pub static mos_schedule_state_version: u32 = 1;
 struct State {
     pcie: pcie::PcieAuto,
     pcie_started: bool,
+    // Count actual rounds. Changing the period never backdates a queued swap.
+    round: u32,
     alone: u64,
     decode: u64,
     draft: draft::DraftPolicy,
@@ -74,7 +121,7 @@ unsafe impl Sync for Shared {}
 
 static STATE: Shared = Shared(UnsafeCell::new(State {
     pcie: pcie::PcieAuto::new(),
-    pcie_started: false,
+    pcie_started: false, round: 0,
     alone: 0,
     decode: 0,
     draft: draft::DraftPolicy::new(draft::MAX_T),
@@ -85,7 +132,7 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
 #[no_mangle]
 pub extern "C" fn mos_policy_state_v1() -> modelos_policy_abi::StateRegion {
     modelos_policy_abi::StateRegion {
-        schema: 0x4d4f5344_00000001,
+        schema: 0x4d4f5344_00000002,
         data: STATE.0.get().cast(),
         bytes: core::mem::size_of::<State>(),
     }
@@ -181,6 +228,20 @@ impl State {
         // `PcieAuto`, unless the table fixes the share: it starts at a
         // one-Request window once the link is measured and reads every
         // window after.
+        let calibration = pcie::Calibration {
+            factor_pct: setting(Setting::PoolFactor),
+            first: setting(Setting::PcieFirst),
+            next: setting(Setting::PcieNext),
+            min_jobs: setting(Setting::PcieMinJobs),
+            idle: setting(Setting::PcieIdle),
+            updates: setting(Setting::PcieUpdates),
+        };
+        if self.pcie.calibration != calibration {
+            // The old automatic share was estimated under different settings.
+            // Start from fresh cumulative counter marks even after the final update.
+            self.pcie_started = false;
+            table.pcie_auto = -1;
+        }
         if table.share().is_none() {
             for _ in self.alone..seen.alone_windows {
                 if !self.pcie_started {
@@ -193,6 +254,7 @@ impl State {
                         seen.pool_ns,
                         seen.pool_jobs,
                     );
+                    self.pcie.calibration = calibration;
                     self.pcie_started = true;
                 } else {
                     let current = table.automatic().map_or(seen.pcie_image, u32::from);
@@ -207,10 +269,11 @@ impl State {
         }
         self.alone = seen.alone_windows;
         if let Some((swaps, resident, at_hand)) = swaps {
-            let every = u64::from(adapt::EVERY);
+            let every = u64::from(setting(Setting::AdaptEvery));
             for window in self.decode..seen.decode_windows {
                 if (window + 1) % every == 0 {
-                    adapt_round(swaps, ((window + 1) / every) as u32, resident, at_hand);
+                    self.round = self.round.wrapping_add(1).max(1);
+                    adapt_round(swaps, self.round, resident, at_hand);
                 }
             }
         }
@@ -223,10 +286,22 @@ impl State {
     /// (or the window has no MTP drafts) and the lookup is expected to give
     /// more tokens a millisecond, write the lookup's drafts.
     fn draft(&mut self, drafts: &mut Drafts) {
+        let fraction = |key| f64::from(setting(key)) / 100.0;
+        let options = draft::Options {
+            cost_alpha: fraction(Setting::DraftCost),
+            token_alpha: fraction(Setting::DraftTokens),
+            decay: fraction(Setting::DraftDecay),
+            margin: fraction(Setting::DraftMargin),
+            confidence: fraction(Setting::DraftConfidence),
+            probes: f64::from(setting(Setting::DraftProbes)),
+            stale: f64::from(setting(Setting::DraftStale)),
+            prior: f64::from(setting(Setting::DraftPrior)),
+            width: setting(Setting::DraftWidth) as usize,
+        };
         let o = drafts.outcome;
         // A window always has rows; none means there was no window.
         if o.rows != 0 {
-            self.draft.observe(
+            self.draft.observe_with(&options,
                 o.lookup(),
                 o.rows as usize,
                 o.accepted as usize,
@@ -242,12 +317,12 @@ impl State {
         let (k, matched) = draft::propose_with(
             history,
             (drafts.widest as usize).min(draft::MAX_T - 1),
-            draft::MIN_MATCH,
+            setting(Setting::DraftMinMatch) as usize,
             draft::MAX_MATCH,
             &mut proposal,
         );
         let mut t_mtp = 1 + drafts.mtp_len.min(drafts.widest) as usize;
-        let pick = self.draft.choose(&mut t_mtp, k, matched, drafts.mtp[0] == proposal[0]);
+        let pick = self.draft.choose_with(&options, &mut t_mtp, k, matched, drafts.mtp[0] == proposal[0]);
         drafts.mtp_len = (t_mtp - 1) as u32;
         if pick.lookup {
             let len = pick.t - 1;
@@ -270,12 +345,13 @@ fn adapt_round(t: &mut Swaps, round: u32, resident: &[u8; JOIN_BITS], at_hand: &
     let key =
         |layer: u32, expert: u32| (layer as usize % 64) * adapt::MAX_EXPERTS + expert as usize;
     let mut busy = [0u64; 64 * adapt::MAX_EXPERTS / 64];
+    let expiry = setting(Setting::SwapExpiry);
     let mut free = 0usize;
     for i in 0..SWAPS {
         let swap = unsafe { t.current(i) };
         if swap.round == 0 {
             free += 1;
-        } else if round.saturating_sub(swap.round) >= 8 {
+        } else if round.wrapping_sub(swap.round) >= expiry {
             t.set(i, adapt::Swap::default());
             free += 1;
         } else {
@@ -292,13 +368,13 @@ fn adapt_round(t: &mut Swaps, round: u32, resident: &[u8; JOIN_BITS], at_hand: &
     // The owner lends these counts between Steps; later rounds read the cumulative decay.
     let usage = unsafe { core::slice::from_raw_parts(t.usage, t.usage_len as usize) };
     let mut out = [adapt::Swap::default(); SWAPS];
-    let chosen = adapt::choose(
-        usage, t.decay,
+    let chosen = adapt::choose_with_thresholds(
+        usage, t.decay, setting(Setting::AdaptCandidate) as f32, setting(Setting::AdaptGain) as f32 / 100.0,
         layers,
         experts,
         |l, e| !held(l, e) && Join::fact(resident, l, e),
         |l, e| !held(l, e) && Join::fact(at_hand, l, e),
-        &mut out[..free],
+        &mut out[..free.min(setting(Setting::SwapBudget) as usize)],
     );
     let mut next = 0usize;
     for swap in &out[..chosen] {
@@ -307,7 +383,7 @@ fn adapt_round(t: &mut Swaps, round: u32, resident: &[u8; JOIN_BITS], at_hand: &
         }
         t.set(next, adapt::Swap { round, ..*swap });
     }
-    t.decay *= adapt::DECAY;
+    t.decay *= setting(Setting::AdaptDecay) as f32 / 100.0;
 }
 
 /// The cheapest tier whose cost is measured. A zero latency is unknown, not
@@ -336,7 +412,7 @@ mod tests {
     fn state() -> State {
         State {
             pcie: pcie::PcieAuto::new(),
-            pcie_started: false,
+            pcie_started: false, round: 0,
             alone: 0,
             decode: 0,
             draft: draft::DraftPolicy::new(draft::MAX_T),

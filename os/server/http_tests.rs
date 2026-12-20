@@ -7,10 +7,13 @@ fn routes(cases: &[(&str, http::Route)]) {
     for (line, expected) in cases { assert_eq!(http::route(line.as_bytes()), *expected, "{line}"); }
 }
 
-fn head(text: &str) -> (std::vec::Vec<u8>, usize) {
-    let bytes = text.as_bytes().to_vec();
-    let have = bytes.len();
-    (bytes, have)
+fn head(text: &str) -> (std::vec::Vec<u8>, usize) { (text.as_bytes().to_vec(), text.len()) }
+
+fn unknown_controls(operands: &[&str]) {
+    for operand in operands {
+        let line = std::format!("POST /modelos/control/{operand} HTTP/1.1");
+        assert_eq!(http::route(line.as_bytes()), http::Route::Unknown, "{line}");
+    }
 }
 
 #[test]
@@ -60,12 +63,8 @@ fn transfer_encoding_is_a_framing_conflict_for_the_owner() {
 fn every_lifecycle_route_names_its_verb_and_its_instance() {
     use http::{Name, Route, Verb};
     for (verb, text) in [
-        (Verb::Park, "park"),
-        (Verb::Activate, "activate"),
-        (Verb::PrefixFlush, "prefix-flush"),
-        (Verb::Load, "load"),
-        (Verb::Unload, "unload"),
-        (Verb::PrefixSpill, "prefix-spill"),
+        (Verb::Park, "park"), (Verb::Activate, "activate"), (Verb::PrefixFlush, "prefix-flush"),
+        (Verb::Load, "load"), (Verb::Unload, "unload"), (Verb::PrefixSpill, "prefix-spill"),
     ] {
         let line = |rest: &str| std::format!("POST /modelos/control/{text}{rest} HTTP/1.1");
         routes(&[(&line("/7"), Route::Lifecycle(verb, Name::Id(7))),
@@ -78,9 +77,7 @@ fn every_lifecycle_route_names_its_verb_and_its_instance() {
         // verbs that take it.
         let bare = http::route(line("").as_bytes());
         match verb {
-            Verb::Park | Verb::Load | Verb::Unload => {
-                assert_eq!(bare, Route::Lifecycle(verb, Name::First))
-            }
+            Verb::Park | Verb::Load | Verb::Unload => assert_eq!(bare, Route::Lifecycle(verb, Name::First)),
             _ => assert_eq!(bare, Route::Unknown),
         }
         // A lifecycle command is a POST.
@@ -103,22 +100,10 @@ fn policy_class_and_control_routes_parse_their_operands() {
     routes(&[("POST /modelos/control/policy/3/deadline HTTP/1.1", Route::Policy { instance: 3, policy: Policy::Deadline }),
         ("POST /modelos/control/policy/3/round-robin HTTP/1.1", Route::Policy { instance: 3, policy: Policy::RoundRobin }),
         ("POST /modelos/control/policy-object/5 HTTP/1.1", Route::PolicyObject { instance: 5 })]);
-    for line in [
-        b"POST /modelos/control/policy/3/fastest HTTP/1.1".as_slice(),
-        b"POST /modelos/control/policy/0/deadline HTTP/1.1",
-        b"POST /modelos/control/policy/3 HTTP/1.1",
-        b"POST /modelos/control/policy-object/0 HTTP/1.1",
-    ] {
-        assert_eq!(http::route(line), Route::Unknown);
-    }
+    unknown_controls(&["policy/3/fastest", "policy/0/deadline", "policy/3", "policy-object/0"]);
     routes(&[("POST /modelos/control/class/4/batch HTTP/1.1", Route::Class { instance: 4, class: Some(Class::Batch) }),
         ("GET /modelos/control/class/4 HTTP/1.1", Route::Class { instance: 4, class: None })]);
-    for line in [
-        b"POST /modelos/control/class/4/fast HTTP/1.1".as_slice(),
-        b"POST /modelos/control/class/0/batch HTTP/1.1",
-    ] {
-        assert_eq!(http::route(line), Route::Unknown);
-    }
+    unknown_controls(&["class/4/fast", "class/0/batch"]);
     routes(&[("GET /modelos/control/stats HTTP/1.1", Route::ControlStats),
              ("GET /modelos/control/gpu-handoff HTTP/1.1", Route::GpuHandoff(false)),
              ("POST /modelos/control/gpu-handoff HTTP/1.1", Route::GpuHandoff(true)),
@@ -170,13 +155,9 @@ fn runtime_creation_routes_separate_source_tokens_from_operation_ids() {
         ("POST /modelos/control/copies/post/7 HTTP/1.1", http::Route::Copy { source: Some(7), class: None, vram_share: None }),
         ("GET /modelos/control/loads/19 HTTP/1.1", http::Route::LoadOperation(19)),
     ]);
-    for line in [
-        b"POST /modelos/control/copies/post/0 HTTP/1.1".as_slice(),
-        b"POST /modelos/control/copies/post/model HTTP/1.1",
-        b"GET /modelos/control/loads/0 HTTP/1.1",
-        b"GET /modelos/control/loads/1/2 HTTP/1.1",
-    ] {
-        assert_eq!(http::route(line), http::Route::Unknown);
+    unknown_controls(&["copies/post/0", "copies/post/model"]);
+    for line in ["GET /modelos/control/loads/0 HTTP/1.1", "GET /modelos/control/loads/1/2 HTTP/1.1"] {
+        assert_eq!(http::route(line.as_bytes()), http::Route::Unknown);
     }
 }
 
@@ -192,17 +173,8 @@ fn vram_shares_use_u64_bytes_and_creation_keeps_class_with_share() {
     }
     routes(&[("GET /modelos/control/vram-share/17 HTTP/1.1", http::Route::VramShare { instance: 17, bytes: None }),
         ("GET /modelos/control/vram-share/17/0 HTTP/1.1", http::Route::MethodNotAllowed("POST"))]);
-    for line in [
-        b"POST /modelos/control/vram-share/0/0 HTTP/1.1".as_slice(),
-        b"POST /modelos/control/vram-share/17/-1 HTTP/1.1",
-        b"POST /modelos/control/vram-share/17/18446744073709551616 HTTP/1.1",
-        b"POST /modelos/control/vram-share/17/0/2 HTTP/1.1",
-        b"POST /modelos/control/copies/post/9/high/1 HTTP/1.1",
-        b"POST /modelos/control/copies/post/0/batch/1 HTTP/1.1",
-        b"POST /modelos/control/copies/post/9/batch/18446744073709551616 HTTP/1.1",
-    ] {
-        assert_eq!(http::route(line), http::Route::Unknown);
-    }
+    unknown_controls(&["vram-share/0/0", "vram-share/17/-1", "vram-share/17/18446744073709551616",
+        "vram-share/17/0/2", "copies/post/9/high/1", "copies/post/0/batch/1", "copies/post/9/batch/18446744073709551616"]);
 }
 
 #[test]
@@ -244,10 +216,7 @@ fn a_head_with_more_headers_than_the_parser_holds_is_refused() {
         text
     };
     let (bytes, have) = head(&line(64));
-    assert!(matches!(
-        http::head(&bytes, have, 4096),
-        http::Progress::Complete { .. }
-    ));
+    assert!(matches!(http::head(&bytes, have, 4096), http::Progress::Complete { .. }));
     let (bytes, have) = head(&line(65));
     assert_eq!(http::head(&bytes, have, 4096), http::Progress::Invalid);
 }

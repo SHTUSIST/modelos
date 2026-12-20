@@ -718,6 +718,12 @@ fn write_operation(
 }
 
 fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) -> fmt::Result {
+    write_live_control(json, connection, active, None)
+}
+
+fn write_live_control(
+    json: &mut Buffer<'_>, connection: &Connection, active: usize, live: Option<&mut crate::engine::Live>,
+) -> fmt::Result {
     use crate::engine::{self, Management};
     use http::{Name, Route, Verb};
     let route = connection.route;
@@ -822,7 +828,7 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
         }
         Route::Tuning { instance, write } => {
             let body = write.then(|| &connection.input[connection.length..connection.length + connection.body]);
-            unsafe { crate::tuning::control(json, instance, body) }
+            unsafe { crate::tuning::control(json, instance, body, live) }
         }
         Route::PolicyStatus(instance) | Route::PolicyRollback { instance, .. } => {
             let result = unsafe { engine::owner::registry::get(instance) }.and_then(|live| {
@@ -857,10 +863,10 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
                 let (metadata, owner) = crate::tuning::target(instance)?;
                 let channel = owner.engine.channel();
                 match route {
-                    Route::Class { class: Some(class), .. } => metadata.class = class,
+                    Route::Class { class: Some(class), .. } => crate::tuning::assign(metadata, class, None, None),
                     Route::VramShare { bytes: Some(bytes), .. } => {
-                        metadata.vram_share = bytes;
-                        metadata.vram_share_set = true;
+                        let class = metadata.class;
+                        crate::tuning::assign(metadata, class, Some(bytes), None);
                     }
                     _ => {}
                 }
@@ -1011,12 +1017,28 @@ pub fn reply(connections: &mut [Connection], out: &mut [u8]) -> Result<usize> {
 }
 
 pub(crate) fn reply_with_handoff(
-    connections: &mut [Connection], out: &mut [u8], mut handoff: Option<&mut crate::engine::boot::Handoff>,
+    connections: &mut [Connection], out: &mut [u8], handoff: Option<&mut crate::engine::boot::Handoff>,
+) -> Result<usize> {
+    reply_inner(connections, out, handoff, None)
+}
+
+/// The live scheduler mapping is borrowed for a control turn only.
+#[cfg(any(test, feature = "kernel"))]
+pub(crate) fn reply_with_engine(
+    connections: &mut [Connection], out: &mut [u8], live: &mut crate::engine::Live,
+) -> Result<usize> {
+    reply_inner(connections, out, None, Some(live))
+}
+
+fn reply_inner(
+    connections: &mut [Connection], out: &mut [u8], mut standalone: Option<&mut crate::engine::boot::Handoff>,
+    mut live: Option<&mut crate::engine::Live>,
 ) -> Result<usize> {
     use crate::engine::boot::Handoff;
     let mut moved = 0;
     let active = connections.iter().filter(|c| c.used).count();
     for (index, c) in connections.iter_mut().enumerate() {
+        let mut handoff = live.as_deref_mut().map(|engine| &mut engine.handoff).or_else(|| standalone.as_deref_mut());
         if c.used && c.phase == Phase::Body && c.unsent.is_empty()
             && c.have >= c.length.saturating_add(c.body)
             && handoff.as_deref().is_some_and(|h| h.blocks())
@@ -1084,7 +1106,10 @@ pub(crate) fn reply_with_handoff(
                 None if c.route == http::Route::Preflight => (http::NO_CONTENT, Ok(())),
                 None if matches!(c.route, http::Route::MethodNotAllowed(_)) => (http::METHOD_NOT_ALLOWED,
                     json.write_str("{\"error\":{\"message\":\"Method not allowed\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"method_not_allowed\"}}")),
-                None if c.route != http::Route::Unknown => (http::OK, write_control(&mut json, c, active)),
+                None if c.route != http::Route::Unknown => (http::OK, match live.as_deref_mut() {
+                    Some(engine) => write_live_control(&mut json, c, active, Some(engine)),
+                    None => write_control(&mut json, c, active),
+                }),
                 None => (http::NOT_FOUND, json.write_str("{\"error\":{\"message\":\"Unknown route\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"not_found\"}}")),
             };
             let mut head = [0; 320];

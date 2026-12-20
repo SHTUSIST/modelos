@@ -13,7 +13,10 @@ activations to the number of catalogue entries. The first physical agent
 scene on this path is pending; host proofs are not GPU results.
 
 The [tuning endpoint](../server/README.md#joint-runtime-tuning) sets each
-Instance's admission defaults, Step limits and placement in one owner turn.
+Instance's admission defaults, Step limits, memory shares and placement
+together with the cross-Instance admission, wake, budget, reclaim and
+scheduler policies in one owner turn. The scheduler and each Instance
+use separate registrations in their own object mappings.
 Image bounds remain the upper limits when policies change.
 
 ## What it is
@@ -82,7 +85,7 @@ request ages after one measured wake of lateness; expired wake deadlines precede
 new in-share arrivals. An overdue RAM wake can also drain busy donors after
 idle reclamation, provided their RAM covers the wake. Accepted Requests finish
 before their backing is reclaimed, and explicit VRAM shares stay set.
-An accepted Request ages after one measured Step of
+By default an accepted Request ages after one measured Step of
 lateness. The oldest aged Instance stops yielding to shorter Steps and receives
 the high runlist; conflicting shared/captured channels drain before posting it.
 The owner's `HOOK_SCHEDULE` decides pacing and runlist priority across

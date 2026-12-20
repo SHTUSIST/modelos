@@ -6,12 +6,22 @@
 //! decode windows, then after 96 and 96 more, rounds to 0.05 within 0.10 to
 //! 0.60, and moves only by a full step (`docs/algorithms.md` F4).
 
-/// Strata's fit of the pool's factor to three machines.
-const POOL_FACTOR: f64 = 1.85;
+/// Parameters that define a single measurement epoch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Calibration {
+    pub factor_pct: u32,
+    pub first: u32,
+    pub next: u32,
+    pub min_jobs: u32,
+    pub idle: u32,
+    pub updates: u32,
+}
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct PcieAuto {
+    pub calibration: Calibration,
     on: bool,
     link_gbps: f64,
     blob_bytes: f64,
@@ -25,6 +35,7 @@ impl PcieAuto {
     /// Off until `start` names the link and the Experts' blob size.
     pub const fn new() -> Self {
         Self {
+            calibration: Calibration { factor_pct: 185, first: 48, next: 96, min_jobs: 300, idle: 2000, updates: 3 },
             on: false,
             link_gbps: 0.0,
             blob_bytes: 0.0,
@@ -48,17 +59,18 @@ impl PcieAuto {
     /// Experts: the new share in twentieths when it moves by a full step
     /// from `current` (twentieths too), else `None`.
     pub fn window(&mut self, pool_ns: u64, jobs: u64, current: u32) -> Option<u32> {
+        let config = self.calibration;
         if !self.on {
             return None;
         }
         self.acc_windows += 1;
-        if self.acc_windows < if self.updates == 0 { 48 } else { 96 } {
+        if self.acc_windows < if self.updates == 0 { config.first } else { config.next } {
             return None;
         }
         // Too few missed Experts to read the pool's speed: look again.
         let count = jobs.saturating_sub(self.mark_jobs);
-        if count < 300 {
-            if self.acc_windows >= 2000 {
+        if count < u64::from(config.min_jobs) {
+            if self.acc_windows >= config.idle {
                 self.on = false;
             }
             return None;
@@ -68,14 +80,15 @@ impl PcieAuto {
         self.mark_jobs = jobs;
         self.acc_windows = 0;
         self.updates += 1;
-        if self.updates >= 3 {
+        if self.updates >= config.updates {
             self.on = false;
         }
         if !(tc_us > 1.0) {
             return None;
         }
         let rate = self.blob_bytes / (tc_us * 1e-6) / 1e9;
-        let balance = self.link_gbps / (self.link_gbps + POOL_FACTOR * rate);
+        let factor = f64::from(config.factor_pct) / 100.0;
+        let balance = self.link_gbps / (self.link_gbps + factor * rate);
         // Rounded to the nearest 0.05 (twentieths), within 0.10 and 0.60.
         let twentieths = ((balance * 20.0 + 0.5) as u32).clamp(2, 12);
         (twentieths != current).then_some(twentieths)

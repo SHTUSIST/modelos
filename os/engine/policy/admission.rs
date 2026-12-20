@@ -82,8 +82,11 @@ pub fn table(now: u64, rows: &mut [Row]) {
     for row in rows.iter_mut() {
         row.late = late(now, &row.pending);
     }
+    let by_slot = crate::tuning::ADMISSION.get() == 2;
+    let eager = crate::tuning::WAKE.get() == 2;
     rows.sort_unstable_by_key(|row| {
         let p = &row.pending;
+        if by_slot { return (0, 0, p.key); }
         match p.deadline {
             Some(due) if due < now && now - due >= wake(p) => (0u8, due, p.key),
             Some(_) if !row.late => (1, start_by(p).unwrap_or(0), p.key),
@@ -102,7 +105,7 @@ pub fn table(now: u64, rows: &mut [Row]) {
             .find(|row| row.pending.parked && row.pending.instance == p.instance)
         {
             first.decision
-        } else if ahead {
+        } else if ahead && !eager {
             Decision::Defer
         } else {
             Decision::Wake

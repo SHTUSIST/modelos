@@ -36,6 +36,15 @@ pub fn choose(
     eligible: impl Fn(u32, u32) -> bool,
     out: &mut [Swap],
 ) -> usize {
+    choose_with_thresholds(usage, decay, CANDIDATE, MIN_GAIN, layers, experts, resident, eligible, out)
+}
+
+/// Evaluate the active policy's thresholds once for the whole round.
+pub fn choose_with_thresholds(
+    usage: &[f32], decay: f32, candidate: f32, min_gain: f32,
+    layers: u32, experts: u32, resident: impl Fn(u32, u32) -> bool,
+    eligible: impl Fn(u32, u32) -> bool, out: &mut [Swap],
+) -> usize {
     let cap = out.len();
     let experts_n = experts as usize;
     if cap == 0 || experts_n == 0 || experts_n > MAX_EXPERTS {
@@ -55,7 +64,7 @@ pub fn choose(
             if resident(layer, e) {
                 vict[nv] = (u, e);
                 nv += 1;
-            } else if u >= CANDIDATE && eligible(layer, e) {
+            } else if u >= candidate && eligible(layer, e) {
                 cand[nc] = (u, e);
                 nc += 1;
             }
@@ -68,7 +77,7 @@ pub fn choose(
         for i in 0..nc.min(nv) {
             let (cu, ce) = cand[i];
             let (vu, ve) = vict[i];
-            if cu < vu + MIN_GAIN {
+            if cu < vu + min_gain {
                 break;
             }
             let swap = Swap {
