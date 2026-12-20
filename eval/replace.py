@@ -43,9 +43,53 @@ def channel(path):
             yield buf
 
 
+def trace_args(path):
+    """Observe QEMU's VFIO reset paths separately from the guest serial port."""
+    return ['-D', str(path), '-trace', 'enable=vfio_pci_reset*',
+            '-trace', 'enable=vfio_pci_hot_reset*', '-trace', 'enable=vfio_device_reset_handler']
+
+
+def reset_sample(path):
+    """Require positive evidence that this QEMU backend logs VFIO resets."""
+    try:
+        with path.open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            if any(is_reset(line) for line in stream):
+                return info.st_dev, info.st_ino, info.st_size
+    except OSError:
+        pass
+    return None
+
+
+def is_reset(line):
+    return any(word.startswith((b'vfio_pci_reset', b'vfio_pci_hot_reset', b'vfio_device_reset_handler'))
+               for word in line.split())
+
+
+def reset_events(path, sample):
+    if sample is None:
+        return None
+    device, inode, offset = sample
+    try:
+        with path.open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != (device, inode) or info.st_size < offset:
+                return None
+            stream.seek(offset)
+            return [line.decode(errors='replace').strip() for line in stream if is_reset(line)]
+    except OSError:
+        return None
+
+
 def status(buf):
     state, generation, size, reuse, hits, misses, hz = struct.unpack_from('<7Q', buf, 8)
+    *ticks, retained, read = struct.unpack_from('<8Q', buf, 64)
+    stages = None
+    if state == READY and generation and ticks[0] and ticks == sorted(ticks):
+        stages = dict(zip(('stage', 'drain', 'seal', 'enter', 'restore'),
+                          (b - a for a, b in zip(ticks, ticks[1:]))))
     return dict(state=state, generation=generation, size=size, reuse=reuse,
+                guest_stage_ns=stages, reused_bytes=retained, read_bytes=read,
                 weight_hits=hits, weight_misses=misses, ticks_per_second=hz)
 
 
@@ -110,8 +154,20 @@ def session(device, cold, disks):
         json.dump(state, stream)
 
 
+def probe_body(corpus, prompt):
+    """Use eval.cold's first 128-ID text with one output, or an operator prompt."""
+    if corpus:
+        with corpus.open() as source:
+            prompt = next((case["text"] for line in source if line.strip()
+                           and len((case := json.loads(line))["input_ids"]) == 128), None)
+        if not prompt:
+            raise ValueError("no 128-ID text in the cold corpus")
+    return json.dumps(dict(text=prompt, stream=True, sampling_params=dict(
+        temperature=0, max_new_tokens=1 if corpus else 32, ignore_eos=True))).encode()
+
+
 def read_probe(stream, start):
-    first, tokens, finished = None, [], False
+    first, tokens, finished, text = None, [], False, None
     for line in stream:
         if not line.startswith(b'data:'):
             continue
@@ -123,6 +179,7 @@ def read_probe(stream, start):
         row = json.loads(payload)
         # ModelOS sends the cumulative sequence in each /generate frame.
         tokens = row['output_ids']
+        text = row.get('text')
         meta = row['meta_info']
         if len(tokens) != meta['completion_tokens'] or not all(type(i) is int for i in tokens):
             raise ValueError('missing or incomplete output IDs')
@@ -131,7 +188,7 @@ def read_probe(stream, start):
         finished = (meta.get('finish_reason') or {}).get('type') in ('length', 'stop')
     if first is None or not finished:
         raise ValueError('missing or incomplete output IDs')
-    return tokens, first
+    return tokens, first, text
 
 
 def difference(before, after):
@@ -156,7 +213,9 @@ def main():
     parser.add_argument('--generation', type=int)
     parser.add_argument('--timeout', type=float, default=60)
     parser.add_argument('--probe-url', help='compare greedy /generate token IDs across the replacement')
-    parser.add_argument('--prompt', default='What is the capital of France?')
+    prompts = parser.add_mutually_exclusive_group()
+    prompts.add_argument('--cold-corpus', type=Path, help='same JSONL corpus as the cold 128/1 run')
+    prompts.add_argument('--prompt', default='What is the capital of France?')
     args = parser.parse_args()
     if not 0 < args.timeout < float('inf'):
         parser.error('timeout must be finite and positive')
@@ -181,12 +240,18 @@ def main():
         if not frequency:
             raise RuntimeError('no running guest clock')
         if args.probe_url:
-            body = json.dumps(dict(text=args.prompt, stream=True, sampling_params=dict(
-                temperature=0, max_new_tokens=32, ignore_eos=True))).encode()
-            before, _ = probe(args.probe_url, body, time.monotonic(), args.timeout)
+            body = probe_body(args.cold_corpus, args.prompt)
+            budget = json.loads(body)['sampling_params']['max_new_tokens']
+            before, _, before_text = probe(args.probe_url, body, time.monotonic(), args.timeout)
+        trace = args.device.with_suffix('.trace')
+        sample = reset_sample(trace)
         start = time.monotonic()
         publish(buf, data, args.generation, reuse)
-        row = wait(buf, args.generation + 1, args.timeout)
+        try:
+            row = wait(buf, args.generation + 1, args.timeout)
+        except (RuntimeError, TimeoutError):
+            print(json.dumps(dict(status(buf), vfio_reset_events=reset_events(trace, sample))))
+            raise
         if not frequency or row['ticks_per_second'] != frequency:
             raise RuntimeError(f"clock mismatch after warm entry: {row}")
         result = dict(row, application='warm-reuse' if reuse else 'warm-reload',
@@ -199,11 +264,13 @@ def main():
         # Persist the new generation even when a subsequent HTTP probe fails.
         try:
             if args.probe_url:
-                after, elapsed = probe(args.probe_url, body, start, args.timeout)
+                after, elapsed, after_text = probe(args.probe_url, body, start, args.timeout)
                 count, first = difference(before, after)
                 result.update(seconds_to_first_token=elapsed, mismatches=count, first_difference=first,
-                              before_ids=before, after_ids=after, full_budget=len(before) == len(after) == 32)
+                              before_ids=before, after_ids=after, before_text=before_text, after_text=after_text,
+                              full_budget=len(before) == len(after) == budget)
         finally:
+            result['vfio_reset_events'] = reset_events(trace, sample)
             print(json.dumps(result))
 
 

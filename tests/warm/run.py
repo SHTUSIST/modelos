@@ -67,7 +67,7 @@ def run_guest(directory, cpus):
         disk.truncate(16 << 20)
     command = ["qemu-system-x86_64", "-accel", "kvm", "-cpu", "host", "-m", "256M",
                "-smp", str(cpus), "-nodefaults", "-no-reboot", "-display", "none",
-               "-kernel", "start", *replace.attach(device), "-device", "loader,file=guest.elf",
+               "-kernel", "start", *replace.attach(device), *replace.trace_args(directory / "warm.trace"), "-device", "loader,file=guest.elf",
                "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-debugcon", "stdio",
                "-drive", "if=none,id=system,file=system.raw,format=raw",
                "-device", "nvme,drive=system,serial=warm-test",
@@ -101,9 +101,13 @@ def run_guest(directory, cpus):
                             raise RuntimeError(f"generation {generation} has {online}/{cpus} cores")
                         row = dict(generation=generation, address=address, page=page, hz=hz,
                                    guest_ns=ticks, host_ns=time.monotonic_ns(), cpus=online)
+                        status = replace.status(mailbox)
+                        row["guest_stage_ns"] = status["guest_stage_ns"]
+                        if generation and not row["guest_stage_ns"]:
+                            raise RuntimeError(f"missing or reversed guest clock sample: {status}")
                         print(json.dumps(row), flush=True)
                         rows.append(row)
-                        if replace.status(mailbox)["generation"] != generation:
+                        if status["generation"] != generation:
                             raise RuntimeError("wrong generation in shared device")
                         if generation == 0:
                             replace.publish(mailbox, b"bad ELF", 0, False)

@@ -260,6 +260,7 @@ impl Body {
     /// Logs the finished transfer loop. It posts no device work.
     unsafe fn finish_body(&mut self) -> Result<bool> {
         if self.directory.and_then(|directory| directory.native).is_some() {
+            super::retention::loaded(self.read_bytes);
             crate::log::note(
                 b"ROLE_NATIVE_BODY disk_io_complete instance=",
                 &[

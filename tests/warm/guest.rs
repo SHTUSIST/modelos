@@ -39,8 +39,9 @@ unsafe extern "C" fn warm_test(page: u64, begin: u64, end: u64, marker: u64) -> 
         core::hint::spin_loop();
     };
     let next = handoff::prepare(None).unwrap().boot_params();
+    update.transferring();
     modelos_core::platform::update::stop_io().unwrap();
     processor::stop_aps().unwrap();
-    update.transferring();
+    update.sealed();
     image.enter(next)
 }

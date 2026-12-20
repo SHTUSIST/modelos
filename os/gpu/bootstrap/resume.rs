@@ -250,7 +250,15 @@ impl<'a> Booted<'a, crate::gpu::bootstrap::ports::Mapped<'a>> {
             context.check_drained(hardware.ram, cursor)?;
         }
         hardware.verify_resume(record.ring, record.tx, record.rx)?;
+        crate::log::note(b"ROLE_WARM_GSP verified tx=", &[(b"", record.tx.into()),
+            (b" rx=", record.rx.into()), (b" next_sequence=", record.next_sequence.into())]);
         Self::resume_checked(program, hardware, tx, rx, copy, record)
+    }
+    pub(crate) fn report_resumed(&self) {
+        if let Ok((tx, rx)) = self.hardware.positions(self.ring) {
+            crate::log::note(b"ROLE_WARM_GSP schedule_and_flush_ack tx=", &[(b"", tx.into()),
+                (b" rx=", rx.into()), (b" next_sequence=", self.next_sequence.into())]);
+        }
     }
     pub(crate) fn checkpoint(&self, cursors: &[Cursor]) -> Result<GpuResume> {
         self.snapshot(self.hardware.positions(self.ring)?, cursors)

@@ -34,7 +34,9 @@ then publishes twenty candidates through the production ivshmem device.
 Every candidate has a different immediate in its text. The successor
 executes that instruction and checks its value against the incoming
 handoff generation. Each report includes the image address, retained
-page, TSC frequency, guest and host time, and online core count. A stale
+page, TSC frequency, guest and host time, and online core count.
+Each successor also reports the five intervals from staging through
+restoration. The harness checks their order using the retained calibration. A stale
 text mapping, an overwritten retained page, a missing generation or a
 clock discontinuity fails the run.
 

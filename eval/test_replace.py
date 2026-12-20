@@ -88,11 +88,68 @@ class WarmTransfer(unittest.TestCase):
     def test_first_token_and_divergence(self):
         from eval import replace
         stream = [b'data: null', b'data: {"output_ids":[8],"meta_info":{"completion_tokens":1}}',
-                  b'data: {"output_ids":[8,3],"meta_info":{"completion_tokens":2,"finish_reason":{"type":"length"}}}', b'data: [DONE]']
-        tokens, elapsed = replace.read_probe(stream, 0)
-        self.assertEqual(tokens, [8, 3])
+                  b'data: {"output_ids":[8,3],"text":"answer","meta_info":{"completion_tokens":2,"finish_reason":{"type":"length"}}}', b'data: [DONE]']
+        tokens, elapsed, text = replace.read_probe(stream, 0)
+        self.assertEqual((tokens, text), ([8, 3], 'answer'))
         self.assertGreater(elapsed, 0)
         self.assertEqual(replace.difference(tokens, [8, 7, 1]), (2, 1))
         self.assertEqual(replace.difference(tokens, tokens), (0, None))
         with self.assertRaises(ValueError):
             replace.read_probe(stream[:2], 0)
+
+    def test_explicit_host_slot_is_not_a_guest_address(self):
+        from eval.guest import warm_devices, SetupError
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            for n, kind in enumerate(('0x030000','0x040300')):
+                address = path / ('0000:01:00.' + str(n))
+                address.mkdir()
+                (address / 'vendor').write_text('0x10de')
+                (address / 'class').write_text(kind)
+            self.assertEqual(warm_devices('0000:01:00.0', path), ('0000:01:00.0', '0000:01:00.1'))
+            for bad in ('../0000:01:00.0', '0000:01:00.1', '0000:01:00.0,rombar=0'):
+                with self.assertRaises(SetupError):
+                    warm_devices(bad, path)
+            (address / 'vendor').write_text('0x1234')
+            with self.assertRaises(SetupError):
+                warm_devices('0000:01:00.0', path)
+
+    def test_unobserved_trace_cannot_report_zero_resets(self):
+        from eval import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / 'warm.trace'
+            self.assertIsNone(replace.reset_sample(trace))
+            trace.write_text('unrelated\n')
+            self.assertIsNone(replace.reset_sample(trace))
+            with trace.open('a') as out:
+                out.write('vfio_pci_reset 0000:01:00.0\n')
+            start = replace.reset_sample(trace)
+            self.assertEqual(replace.reset_events(trace, start), [])
+            with trace.open('a') as out:
+                out.write('vCPU vfio_pci_reset_flr 0000:01:00.0\n')
+            self.assertEqual(len(replace.reset_events(trace, start)), 1)
+            trace.write_text('')
+            self.assertIsNone(replace.reset_events(trace, start))
+
+    def test_guest_reports_whole_replacement_intervals(self):
+        from eval import replace
+        raw = bytearray(4096)
+        struct.pack_into("<QQ", raw, 8, replace.READY, 1)
+        struct.pack_into('<8Q', raw, 64, 40, 65, 81, 110, 139, 171, 200, 210)
+        row = replace.status(raw)
+        self.assertEqual(row['guest_stage_ns'], dict(stage=25, drain=16, seal=29, enter=29, restore=32))
+        self.assertEqual((row['reused_bytes'], row['read_bytes']), (200, 210))
+
+    def test_cold_reference_shape_uses_the_same_text_and_budget(self):
+        from eval import replace
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / 'corpus.jsonl'
+            corpus.write_text(json.dumps(dict(text='short', input_ids=[1])) + '\n')
+            with self.assertRaises(ValueError):
+                replace.probe_body(corpus, None)
+            with corpus.open('a') as out:
+                print(json.dumps(dict(text='first', input_ids=[2] * 128)), file=out)
+                print(json.dumps(dict(text='second', input_ids=[3] * 128)), file=out)
+            request = json.loads(replace.probe_body(corpus, None))
+            self.assertEqual((request['text'], request['sampling_params']['max_new_tokens']), ('first', 1))

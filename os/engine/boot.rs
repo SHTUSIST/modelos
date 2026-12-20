@@ -376,6 +376,7 @@ impl Replacement {
                     crate::log::note(b"ROLE_WARM failed after drain", &[]);
                     crate::platform::processor::halt();
                 }
+                self.window.sealed();
                 self.image.take().unwrap().enter(record.boot_params());
             }
         }

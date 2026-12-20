@@ -96,6 +96,13 @@ loader. Keep both revisions in Git. From the repository root run
 MODELOS_WARM=1 python3 tools/serve.py
 ```
 
+On a prepared host with a different PCI address, also set
+`MODELOS_WARM_GPU` to the full host address of the GPU (function 0).
+The launcher checks for an NVIDIA display controller and an optional
+same-slot NVIDIA audio function. This does not change driver bindings,
+the captured GPU identity or the GPU lock. The original boot capture
+must still match the card.
+
 Use the evidence directory printed by the server. In a second shell on
 the same host, select the candidate source in the build worktree and run
 
@@ -122,7 +129,23 @@ executable images. The optional probe submits the same greedy request
 before and after the jump. Its result reports both token sequences,
 mismatch count, first differing index, weight hits and misses, and elapsed
 time from publication to readiness and to the first returned token.
-An interrupted probe cannot undo a successful transfer.
+An interrupted probe cannot undo a successful transfer. Add
+`--cold-corpus "$corpus"` to reuse the first 128-ID text and single
+output token of the cold test. Otherwise the prompt requests 32 tokens.
+Compare both IDs and text against the independent cold receipt.
+
+`guest_stage_ns` measures ELF staging, drain, device and CPU shutdown,
+entry until the new owner finds the mailbox, and restoration until ready.
+The native weight counters distinguish logical bytes reused from completed
+disk transfer bytes. A retry for RAM alone does not count as a disk read.
+The serial log records GSP TX, RX and next sequence at claim and after
+successful schedule and cache-flush replies.
+
+For GPU runs QEMU logs its VFIO reset paths to `warm.trace`. The host
+reports the matching lines since publication in `vfio_reset_events`.
+An empty array means no additional traced calls. A null value means
+there was no usable trace or no earlier reset to establish coverage.
+Neither result alone establishes physical GPU continuity.
 
 The old image validates and stages all segments before it stops taking
 requests. It finishes buffered work and waits for replies and GPU work to

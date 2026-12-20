@@ -34,6 +34,9 @@ impl Update {
         let base = mmio::map_resource(address, length, mmio::Cache::Uncached).ok()?.pointer().cast::<u64>();
         pci::command(bdf, 2, 0);
         if read_volatile(base) != MAGIC { return None; }
+        // Words 8..13 use the same calibrated guest clock on both sides.
+        // The successor starts its restore interval when it finds this window.
+        write_volatile(base.add(12), envelope::role_now_ns());
         Some(Self { base, reuse: false })
     }
 
@@ -45,6 +48,10 @@ impl Update {
         write_volatile(self.base.add(5), hits);
         write_volatile(self.base.add(6), misses);
         write_volatile(self.base.add(7), envelope::ticks_per_second());
+        let (reused, read) = crate::image::activation::retention::bytes();
+        write_volatile(self.base.add(14), reused);
+        write_volatile(self.base.add(15), read);
+        write_volatile(self.base.add(13), envelope::role_now_ns());
         self.publish(READY);
     }
     unsafe fn publish(&mut self, state: u64) {
@@ -58,12 +65,14 @@ impl Update {
     pub unsafe fn poll(&mut self) -> Option<Image> {
         if read_volatile(self.base.add(1)) != SUBMITTED { return None; }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        write_volatile(self.base.add(8), envelope::role_now_ns());
         let bytes = read_volatile(self.base.add(3)) as usize;
         let reuse = read_volatile(self.base.add(4));
         if (1..=SIZE - HEADER).contains(&bytes) && reuse <= 1 {
             let data = core::slice::from_raw_parts(self.base.cast::<u8>().add(HEADER), bytes);
             if let Ok(image) = Image::stage(data) {
                 self.reuse = reuse == 1;
+                write_volatile(self.base.add(9), envelope::role_now_ns());
                 self.publish(DRAINING);
                 return Some(image);
             }
@@ -74,7 +83,16 @@ impl Update {
     /// Mark irreversible transfer. A timeout now requires a cold boot.
     /// # Safety
     /// Sole owner, after the drain.
-    pub unsafe fn transferring(&mut self) { self.publish(TRANSFERRING); }
+    pub unsafe fn transferring(&mut self) {
+        write_volatile(self.base.add(10), envelope::role_now_ns());
+        self.publish(TRANSFERRING);
+    }
+    /// Last timestamp before entering the staged ELF.
+    /// # Safety
+    /// Sole owner after all device and secondary CPU shutdowns.
+    pub unsafe fn sealed(&mut self) {
+        write_volatile(self.base.add(11), envelope::role_now_ns());
+    }
     pub(crate) unsafe fn failed(&mut self) { self.publish(FAILED); }
     pub(crate) unsafe fn rejected(&mut self) { self.publish(REJECTED); }
 }

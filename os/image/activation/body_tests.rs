@@ -666,7 +666,7 @@ fn warm_weights_admit_before_disk_reads_and_release_unmapped_grants() {
         body.programs.as_mut().unwrap().code = Some((0, core::mem::zeroed()));
         assert!(body.reserve_ram().unwrap() && body.poll(1).unwrap());
         assert!(body.staging_missing() && !body.disk_in_flight());
-        assert_eq!((body.inherited.len(), body.count), (2, 0));
+        assert_eq!((body.inherited.len(), body.count, retention::bytes()), (2, 0, (2560, 0)));
         assert!(super::super::upload::Upload::room_asks(&mut body).unwrap().iter().all(|(_, ask)| ask.bytes == 0));
         assert!(body.retire().unwrap());
         assert_eq!(objects::with_memory(|m| m.stats(Tier::Vram).allocated_bytes), 0);

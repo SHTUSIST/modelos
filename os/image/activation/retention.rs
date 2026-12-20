@@ -20,6 +20,22 @@ pub(crate) fn training_submitted() { TRAINED.store(true, Relaxed); }
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+static REUSED_BYTES: AtomicU64 = AtomicU64::new(0);
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn bytes() -> (u64, u64) {
+    (REUSED_BYTES.load(Relaxed), READ_BYTES.load(Relaxed))
+}
+
+// A reservation can be retried many times. Count a miss only once the
+// native Body has actually fenced its final disk transfer.
+pub(super) unsafe fn loaded(bytes: u64) {
+    if objects::with_memory(|m| m.preserved_vram.is_some()) {
+        MISSES.fetch_add(1, Relaxed);
+        READ_BYTES.fetch_add(bytes, Relaxed);
+    }
+}
+
 /// Native admissions satisfied by retained VRAM and those falling back to disk.
 pub(crate) fn stats() -> (u64, u64) {
     (HITS.load(Relaxed), MISSES.load(Relaxed))
@@ -145,19 +161,19 @@ pub(super) unsafe fn reuse(body: &mut Body) -> bool {
     let Some(empty) = objects::with_memory(|m| m.preserved_vram.as_ref().map(Vec::is_empty)) else {
         return false;
     };
-    let hit = (|| {
+    let retained = (|| {
         if empty { return None; }
         let source = identity(body)?;
         let asks = Upload::room_asks(body).ok()?;
         let bytes = [asks[0].1.bytes, asks[2].1.bytes];
         body.inherited.try_reserve_exact(2 * KV_EXTENTS).ok()?;
-        Some(objects::with_memory(|m| claim(m, source, bytes, &mut body.inherited)))
-    })().unwrap_or(false);
-    let counter = if hit { &HITS } else { &MISSES };
-    counter.fetch_add(1, Relaxed);
-    let (hits, misses) = stats();
-    crate::log::note(b"ROLE_NATIVE_WEIGHT_REUSE hits=", &[(b"", hits), (b" misses=", misses)]);
-    hit
+        objects::with_memory(|m| claim(m, source, bytes, &mut body.inherited))
+            .then_some(source[0][5] + source[1][5])
+    })();
+    let Some(bytes) = retained else { return false };
+    REUSED_BYTES.fetch_add(bytes, Relaxed);
+    HITS.fetch_add(1, Relaxed);
+    true
 }
 
 #[cfg(test)]

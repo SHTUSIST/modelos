@@ -181,6 +181,7 @@ impl<'a, S: BlockQueue> Restore<'a, S> {
                 if !booted.peer_fence((0, 0, false, false)).map_err(|_| Error::Engine)? {
                     return Ok(false);
                 }
+                booted.report_resumed();
                 self.flush_pending = false;
                 return Ok(true);
             }
