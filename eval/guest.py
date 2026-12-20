@@ -629,6 +629,15 @@ class Guest:
                     "-device",
                     "nvme,drive=efi-boot,serial=modelos-efi,bootindex=1",
                 ]
+            # Opt in only for a trusted private guest. Append after the frozen PCI slots.
+            if os.environ.get("MODELOS_WARM") == "1":
+                from eval.replace import attach, session
+                if isinstance(self.nvme, str):
+                    raise ValueError("warm replacement requires emulated system NVMe")
+                session(self.run_dir / "warm.bin", json.loads((paths["build"] / "build-done.json").read_text()),
+                        [self.disk, self.firmware_disk, *self.data_disks])
+                self.command += attach(self.run_dir / "warm.bin")
+                self.record["warm_device"] = str(self.run_dir / "warm.bin")
             if self.cpu_only:
                 self.record.update(gpu_passthrough=False, gpu_lock=False, firmware="OVMF UEFI")
             # Preboot only: the parent/lock owner keeps running. No active GPU process

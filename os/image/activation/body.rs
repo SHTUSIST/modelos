@@ -123,7 +123,7 @@ impl Body {
             }
             return Ok(self.waiting_ram.is_none());
         }
-        if self.prepared != 0 || self.step.is_some() {
+        if self.done || self.prepared != 0 || self.step.is_some() {
             return Ok(true);
         }
         if self.metadata.is_none() {
@@ -135,6 +135,11 @@ impl Body {
         }
         let directory = self.directory();
         let loads = self.loads(&directory)?;
+        if super::retention::reuse(self) {
+            self.count = 0;
+            self.done = true;
+            return Ok(true);
+        }
         let admitted = Self::reserve_pieces(
             self.reads, &mut self.prepared, &mut self.waiting_ram,
             loads.iter().map(|load| {
@@ -210,7 +215,8 @@ impl Body {
             .map(MemoryRegion::bytes).sum()
     }
     pub(crate) fn staging_missing(&self) -> bool {
-        self.is_native() && (0..self.prepared).any(|i| unsafe { (*self.reads.add(i)).buffer.is_none() })
+        self.is_native() && ((self.done && self.count == 0)
+            || (0..self.prepared).any(|i| unsafe { (*self.reads.add(i)).buffer.is_none() }))
     }
     /// One original Device/Step action per existing owner pass. Cancellation
     /// deadline is policy and never retires source/target or fabricates data.
@@ -447,6 +453,10 @@ impl Body {
             disk.retire()?;
             self.weight_disk = None;
         }
+        while let Some(&(_, id)) = self.inherited.last() {
+            objects::with_memory(|m| m.free(id)).map_err(|_| Error::Engine)?;
+            self.inherited.pop();
+        }
         if self.prepared != 0 {
             MemoryRegion::retire_slot(&mut (*self.reads.add(self.prepared - 1)).buffer)
                 .map_err(|_| Error::Engine)?;
@@ -523,7 +533,9 @@ pub struct Body {
     pub(crate) banks: super::residency::Banks,
     pub(crate) disk: SourceDisk,
     source: &'static crate::memory::Lease,
-    segment: ModelSource,
+    pub(super) segment: ModelSource,
+    /// New grants for both untouched VRAM banks, transferred to Upload.
+    pub(super) inherited: alloc::vec::Vec<(usize, ObjectId)>,
     metadata: Option<MemoryRegion<CoherentRam>>,
     /// The metadata disk's admitted extent, which the plan is bounded by.
     arenas: alloc::vec::Vec<Arena>,
@@ -624,6 +636,7 @@ impl Body {
             banks: super::residency::Banks::EMPTY,
             disk,
             source,
+            inherited: alloc::vec::Vec::new(),
             segment: ModelSource::Native {
                 image: crate::image::BootSegment {
                     kind: 0,

@@ -521,6 +521,17 @@ unsafe fn reclaim(index: u32) -> Result<bool> {
     Ok(true)
 }
 
+/// Only the serving owner observes the initialization publication.
+pub(crate) unsafe fn serving() -> bool { *addr_of!(READY) }
+
+/// Wait for all retained replies before resetting the emulated NIC.
+#[cfg(all(feature = "kernel", not(test)))]
+pub(crate) unsafe fn replies_drained() -> bool {
+    if !*addr_of!(READY) { return true; }
+    let s = stack();
+    s.handles.iter().flatten().all(|&h| s.sockets.get::<tcp::Socket>(h).send_queue() == 0)
+}
+
 /// Take the deferred count, so one observation is answered once.
 pub fn take_deferred_syns() -> u64 {
     unsafe {

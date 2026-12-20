@@ -92,3 +92,8 @@ Demand-block Moves keep the sole original Mapping pin while
 reserving destination bytes; the serialized Instance owner excludes work and
 admission until COPY, same-VA remap and temporary-alias retirement complete.
 Request pins on the pool heads remain intact, and those heads are not moved.
+
+A warm Image may pass unclaimed VRAM extents with opaque source metadata.
+These bytes have no allocation privilege. The first overlapping allocation,
+import or Move reservation invalidates their saved origin before any writer
+can use the grant. Image admission must still acquire its normal extents.

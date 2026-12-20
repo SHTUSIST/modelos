@@ -180,6 +180,11 @@ impl<'a> Buffer<'a> {
         }
         // Counter 0's last notification write landed once `NOTIFY_INFO` bit 1 is set.
         if io.read32(NOTIFY_INFO)? & 1 << 1 != 0 {
+            // A failed restart may have reached the device. PUSHED alone
+            // cannot retire a ring whose programmed producer is still on.
+            if self.address.is_some() && io.read32(NOTIFY_LO)? & 1 != 0 {
+                return Err(Error::Uncertain);
+            }
             self.stopped = true;
         }
         Ok(self.stopped)
@@ -437,10 +442,9 @@ mod tests {
             assert!(buffer.stop(&mut io).unwrap());
             io.fail_enable = true;
             assert_eq!(buffer.restart(&mut io), Err(Error::Uncertain));
-            assert!(
-                buffer.release().is_err(),
-                "uncertain enable cannot free live DMA storage"
-            );
+            io.writes.push((NOTIFY_LO, 0x7001)); // an uncertain enable reached the device
+            assert_eq!(buffer.stop(&mut io), Err(Error::Uncertain));
+            assert!(buffer.release().is_err(), "uncertain enable cannot free live DMA storage");
         }
     }
 

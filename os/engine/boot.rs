@@ -8,10 +8,14 @@ const STAGES: [unsafe fn(&mut Owner); 3] = [Owner::disk, Owner::payloads, Owner:
 
 /// State shared only between the service and its own activation callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Handoff { Idle, Requested, Running, Complete, Busy, Unavailable, Failed }
+pub enum Handoff { Idle, Requested, Running, Complete, Busy, Unavailable, Draining, Drained, Sealing, Failed }
 impl Handoff {
     pub(crate) fn blocks(self) -> bool {
-        matches!(self, Self::Requested | Self::Running | Self::Failed)
+        matches!(self, Self::Requested | Self::Running | Self::Sealing | Self::Failed)
+    }
+
+    pub(crate) fn admission_closed(self) -> bool {
+        self.blocks() || matches!(self, Self::Draining | Self::Drained)
     }
 }
 
@@ -85,7 +89,6 @@ impl Owner {
     /// Run between passes with admission and all other device users paused.
     /// Keep this owner pinned and submissions closed after any polling error.
     pub(crate) unsafe fn poll_handoff(&mut self, state: &mut Handoff) {
-        use super::objects::InstanceState::{Ready, Drained, Retired, Retained};
         let Some(Ok(gpu)) = self.restore.as_mut().filter(|_| self.restore_done) else {
             *state = Handoff::Unavailable;
             return;
@@ -93,12 +96,7 @@ impl Owner {
         let preemption = self.images.schedule_table.preemption;
         if *state == Handoff::Requested {
             *state = Handoff::Busy;
-            if super::owner::registry::entries().any(|(_, _, instance)| instance.is_some_and(|i| {
-                !matches!(i.state(), Ready | Drained | Retired | Retained)
-                    || i.holds_requests() || i.needs_poll() || i.engine.training_active()
-                    || !i.engine.prefix.is_idle()
-                    || i.engine.native.as_ref().is_some_and(|native| !native.is_idle())
-            })) { return; }
+            if !Self::instances_quiet() { return; }
             let Some(channels) = self.images.handoff_channels() else { return };
             let Ok(saved) = gpu.checkpoint(channels) else { return };
             if gpu.begin_handoff(channels, &saved, preemption).is_ok() {
@@ -237,7 +235,16 @@ impl Owner {
                         // payload owner leaves free.
                         let free_step = initialized.next_step_id();
                         let tokenizer = initialized.tokenizer().ok();
-                        self.restore = Some(crate::gpu::device::Restore::new(initialized));
+                        self.restore = Some(match crate::platform::handoff::incoming() {
+                            None => crate::gpu::device::Restore::new(initialized),
+                            Some(record) => {
+                                // Never replay firmware on a retained device.
+                                let warm = crate::gpu::device::WarmGpu::read(&record.gpu)
+                                    .expect("invalid warm GPU record");
+                                crate::image::activation::retention::import(&record.weights);
+                                crate::gpu::device::Restore::resume(initialized, &warm)
+                            }
+                        });
                         self.images.start_catalogue(tokenizer, free_step);
                     }
                     Ok(false) => {}
@@ -302,6 +309,120 @@ impl Owner {
     }
 }
 
+
+use crate::platform::{handoff, replace::Image as Successor, update::{self, Update}};
+
+/// Private to the serialized BSP. Admission closes before any device moves.
+/// A timeout while draining leaves the incumbent in service. Once any DMA
+/// owner has stopped, a failure requires an actual cold restart.
+pub(crate) struct Replacement {
+    window: Update,
+    image: Option<Successor>,
+    advertised: bool,
+    deadline: u64,
+}
+
+impl Replacement {
+    pub(crate) unsafe fn discover() -> Option<Self> {
+        Some(Self { window: Update::discover()?, image: None, advertised: false, deadline: 0 })
+    }
+
+    pub(crate) unsafe fn poll(&mut self, owner: &mut Owner, now: u64, state: &mut Handoff) {
+        if self.image.is_none() {
+            if now < self.deadline || state.admission_closed() { return; }
+            self.deadline = now.saturating_add(1_000_000);
+            if !self.advertised {
+                if owner.images.startup_failed {
+                    self.window.failed();
+                    return;
+                }
+                if !owner.restore_done || !crate::net::stack::serving() { return; }
+                let expected = (&*owner.images.system_ptr).catalogue().model_count();
+                let mut ready = 0;
+                for (info, _, instance) in super::owner::registry::entries() {
+                    if info.copy { continue; }
+                    let Some(instance) = instance else {
+                        self.window.failed();
+                        return;
+                    };
+                    if instance.state() != crate::InstanceState::Ready { return; }
+                    ready += 1;
+                }
+                if expected == 0 || ready != expected { return; }
+                let (hits, misses) = crate::image::activation::retention::stats();
+                self.window.ready(handoff::incoming().map_or(0, |r| r.generation()), hits, misses);
+                self.advertised = true;
+            }
+            self.image = self.window.poll();
+            if self.image.is_some() {
+                *state = Handoff::Draining;
+                self.deadline = now.saturating_add(30_000_000_000);
+            }
+            return;
+        }
+        if now < self.deadline {
+            if *state != Handoff::Drained || !owner.quiet() { return; }
+            let catalogue = (&*owner.images.system_ptr).catalogue();
+            if let Ok(record) = handoff::prepare(Some(catalogue)) {
+                if self.window.reuse {
+                    if let Some(retained) = &owner.images.retained_activations {
+                        crate::image::activation::retention::export(&mut record.weights, &retained.slots);
+                    }
+                }
+                *state = Handoff::Sealing;
+                self.window.transferring();
+                if owner.seal(record).is_err() {
+                    self.window.failed();
+                    crate::log::note(b"ROLE_WARM failed after drain", &[]);
+                    crate::platform::processor::halt();
+                }
+                self.image.take().unwrap().enter(record.boot_params());
+            }
+        }
+        self.image.take().unwrap().retire().expect("release unstarted image");
+        self.window.rejected();
+        *state = Handoff::Idle;
+        self.deadline = now;
+    }
+}
+
+impl Owner {
+    unsafe fn instances_quiet() -> bool {
+        use super::objects::InstanceState::{Ready, Drained, Retired, Retained};
+        !super::owner::registry::entries().any(|(_, _, instance)| instance.is_some_and(|i| {
+            !matches!(i.state(), Ready | Drained | Retired | Retained)
+                || i.holds_requests() || i.needs_poll() || i.engine.training_active()
+                || !i.engine.prefix.is_idle()
+                || i.engine.native.as_ref().is_some_and(|native| !native.is_idle())
+        }))
+    }
+
+    unsafe fn quiet(&mut self) -> bool {
+        if !Self::instances_quiet() { return false; }
+        let Some(Ok(gpu)) = self.restore.as_mut().filter(|_| self.restore_done) else { return false };
+        self.images.handoff_channels().is_some_and(|channels| gpu.checkpoint(channels).is_ok())
+    }
+
+    unsafe fn seal(&mut self, record: &mut handoff::Record) -> crate::Result<()> {
+        use crate::Error::Engine;
+        update::stop_io()?;
+        let gpu = self.restore.as_mut().and_then(|r| r.as_mut().ok()).ok_or(Engine)?;
+        let (channels, space) = self.images.warm_owners().ok_or(Engine)?;
+        let deadline = envelope::role_now_ns().saturating_add(5_000_000_000);
+        loop {
+            match gpu.export_warm(channels, space) {
+                Ok(saved) => {
+                    saved.write(&mut record.gpu).map_err(|_| Engine)?;
+                    break;
+                }
+                Err(crate::gpu::Error::Busy) if envelope::role_now_ns() < deadline => core::hint::spin_loop(),
+                Err(_) => return Err(Engine),
+            }
+        }
+        crate::platform::processor::stop_aps()
+    }
+}
+
 #[cfg(test)]
 mod progress_tests {
     use super::*;
@@ -316,6 +437,9 @@ mod progress_tests {
     }
     #[test]
     fn startup_progress_and_idle_passes() {
+        assert!(!Handoff::Draining.blocks() && Handoff::Draining.admission_closed());
+        assert!(Handoff::Sealing.blocks() && Handoff::Sealing.admission_closed());
+        assert!(!Handoff::Idle.admission_closed());
         let mut owner = Owner {
             disk_startup: Some(Err(crate::disk::Refusal::Missing)), disk_done: false,
             initialization: None, payloads_done: false, restore: None, restore_done: false,

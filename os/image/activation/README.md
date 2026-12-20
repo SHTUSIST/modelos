@@ -238,3 +238,22 @@ Flash records into
 its argument frame's preparation slot; its timestamp reports occupy the same
 slot's charged extra span. Driver windows and shader-local geometry pass
 directly to the binding, without a second set of command Objects.
+
+## Native weights across a warm image change
+
+After the owner drains, it can export both fenced native payloads from each
+resident Instance. The handoff carries ten u64 words per extent. They name the
+disk ordinal, partition sector and size, bank number, payload offset and size,
+offset within that bank, owning Instance, physical VRAM address and length.
+The ordinal is meaningful only for the same attached, unchanged read-only
+disks. An admitted training job disables export for that boot.
+
+Import happens after heap setup and before the new GPU owner can write VRAM.
+The allocator discards a candidate as soon as a new allocation, import or
+Move destination overlaps it. Freeing that grant cannot restore provenance.
+Body recomputes the two placement requests before issuing reads. Only an
+exact match of both disk sources and all fresh VRAM grants in order skips
+staging and copying. A mismatch releases the fresh grants and uses the normal
+disk path. Graph Images, mixed-tier placements and partially drained uploads
+are ineligible. Upload maps the new grants through the usual MMU fences.
+The log reports hit and miss counts per warm admission attempt.

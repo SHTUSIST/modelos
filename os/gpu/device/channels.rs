@@ -97,8 +97,10 @@ impl<'a> Channels<'a> {
             let lease = backing.lease().map_err(|_| gpu::Error::Invalid)?;
             let pending = (lease, core::slice::from_raw_parts_mut(cpu, entries));
             let doorbell = restore.claim.unwrap().doorbell(context.doorbell())?;
+            let at = restore.resumed.as_ref().map(|saved| saved[at]);
             let mut channel = context
-                .inherit(restore.initialized.ram(), doorbell, pending, Cursor::FRESH)
+                .inherit_checked(restore.initialized.ram(), doorbell, pending,
+                    at.unwrap_or(Cursor::FRESH), at.is_some())
                 .map_err(|(error, _, _)| error)?;
             ptr::addr_of_mut!((*record).share).write(crate::gpu::channel::Share {
                 outstanding: 0,
@@ -232,12 +234,8 @@ mod tests {
     fn shared_compute_views_never_consume_or_relabel_copy_contexts() {
         unsafe {
             let _pool = objects::HostPool::new(16384 * 8);
-            let metadata = MemoryRegion::allocate(
-                crate::memory::Kind::Program,
-                (4 * size_of::<Slot>()) as u64,
-                align_of::<Slot>() as u64,
-            )
-            .unwrap();
+            let metadata = MemoryRegion::allocate(crate::memory::Kind::Program,
+                (4 * size_of::<Slot>()) as u64, align_of::<Slot>() as u64).unwrap();
             let slots = metadata.pointer().cast::<Slot>();
             let engines = [Engine::Compute, Engine::Compute, Engine::Copy, Engine::Copy];
             for (at, engine) in engines.into_iter().enumerate() {
@@ -253,29 +251,18 @@ mod tests {
                     doorbell_bytes: 160,
                     token: at as u32 + 1,
                 };
-                let backing = MemoryRegion::allocate(
-                    crate::memory::Kind::Program,
-                    (3 * size_of::<Pending>()) as u64,
-                    align_of::<Pending>() as u64,
-                )
-                .unwrap();
+                let backing = MemoryRegion::allocate(crate::memory::Kind::Program,
+                    (3 * size_of::<Pending>()) as u64, align_of::<Pending>() as u64).unwrap();
                 let pending = backing.pointer().cast::<Pending>();
                 pending.cast::<[Pending; 3]>().write([Pending::FREE; 3]);
-                let mut channel = Channel::inherit_engine(
-                    aliases,
-                    core::slice::from_raw_parts_mut(pending, 3),
-                    engine,
-                )
-                .unwrap();
+                let table = core::slice::from_raw_parts_mut(pending, 3);
+                let mut channel = Channel::inherit_engine(aliases, table, engine).unwrap();
                 let record = slots.add(at);
                 record.write(Slot {
                     backing: Some(backing),
                     channel: None,
                     rm_handle: at as u32 + 7,
-                    share: crate::gpu::channel::Share {
-                        outstanding: 0,
-                        views: 1,
-                    },
+                    share: crate::gpu::channel::Share { outstanding: 0, views: 1 },
                     aliases: Some(aliases),
                 });
                 channel.attach(ptr::addr_of_mut!((*record).share));
@@ -296,22 +283,12 @@ mod tests {
             let latency = channels.take_compute_for(Table::DEFAULT.priority(Class::Latency)).unwrap();
             assert_eq!((a.id, b.id), (0, 1));
             assert!((*slots).channel.is_none() && (*slots.add(1)).channel.is_none());
-            let batch = channels
-                .take_compute_for(Table::DEFAULT.priority(Class::Batch))
-                .unwrap();
+            let batch = channels.take_compute_for(Table::DEFAULT.priority(Class::Batch)).unwrap();
             assert_eq!((latency.id, latency.rm_handle), (b.id, b.rm_handle));
             assert_eq!((batch.id, batch.rm_handle), (a.id, a.rm_handle));
-            let off = Table {
-                priority: false,
-                ..Table::DEFAULT
-            };
-            let disabled = channels
-                .take_compute_for(off.priority(Class::Latency))
-                .unwrap();
-            assert_eq!(
-                (disabled.id, disabled.rm_handle),
-                (batch.id, batch.rm_handle)
-            );
+            let off = Table { priority: false, ..Table::DEFAULT };
+            let disabled = channels.take_compute_for(off.priority(Class::Latency)).unwrap();
+            assert_eq!((disabled.id, disabled.rm_handle), (batch.id, batch.rm_handle));
             let mut release = 0;
             let ticket = crate::resources::Ticket { step: 7, op: 1 };
             b.channel.post(ticket, 0x4000, 4, &mut release, 9).unwrap();
@@ -324,10 +301,7 @@ mod tests {
             let mut many = Vec::new();
             for _ in 0..16 {
                 let lent = channels.take_compute_for(Table::DEFAULT.priority(Class::Latency));
-                assert!(
-                    lent.is_ok(),
-                    "RAM-backed pending tables must not stop at eight views"
-                );
+                assert!(lent.is_ok(), "RAM-backed pending tables must not stop at eight views");
                 let view = lent.unwrap();
                 assert!(view.id < 2 && view.rm_handle == view.id + 7);
                 assert_eq!(view.channel.engine(), Engine::Compute);
@@ -342,9 +316,7 @@ mod tests {
                 }
             }
             channels.runlists = crate::gpu::runlist::Runlists::of([Engine::Compute].into_iter());
-            let single = channels
-                .take_compute_for(crate::gpu::runlist::Priority::High)
-                .unwrap();
+            let single = channels.take_compute_for(crate::gpu::runlist::Priority::High).unwrap();
             assert_eq!(
                 (single.id, single.rm_handle),
                 (a.id, a.rm_handle),

@@ -199,6 +199,7 @@ impl Disk {
             report("decode_on", Refusal::Io);
             return Err(Refusal::Io);
         }
+        crate::platform::update::nvme(bdf, registers);
         let mmio = Mmio::bind(registers, length as usize).map_err(|_| Refusal::Invalid)?;
         let mut bar = Bar { mmio, bdf };
         let cap = bar

@@ -138,6 +138,7 @@ pub(crate) unsafe fn submit(instance: u64, body: &[u8]) -> crate::Result<()> {
     instance.flush_prefix()?;
     let job = crate::platform::objects::with_memory(|memory| Job::begin(ids, programs.map(Option::unwrap), memory))?;
     instance.engine.planned_slot = None;
+    crate::image::activation::retention::training_submitted();
     instance.engine.training = Some(job);
     instance.engine.training_result = None;
     Ok(())

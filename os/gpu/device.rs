@@ -52,6 +52,11 @@ impl Claim {
     /// canonical ObjectMemory/PAT/core rendezvous have already been initialized.
     /// This function does not make any of those proofs from metadata.
     pub unsafe fn for_program(program: &Program<'_>) -> core::result::Result<Self, Failure> {
+        Self::acquire(program, None)
+    }
+    unsafe fn acquire(
+        program: &Program<'_>, warm: Option<&WarmGpu>,
+    ) -> core::result::Result<Self, Failure> {
         let before = |error| Failure {
             error,
             mapping_error: None,
@@ -75,7 +80,10 @@ impl Claim {
             original_command: pci::config_read(facts.bdf(), 4) as u16,
             enabled: false,
         };
-        let result = claim.prepare(program);
+        let result = match warm {
+            None => claim.prepare(program),
+            Some(record) => claim.adopt(program, record),
+        };
         match result {
             Ok(()) => Ok(claim),
             Err((error, mapping_error)) => Err(Failure {
@@ -115,15 +123,7 @@ impl Claim {
             // The high half of a 64-bit BAR is never probed as a second BAR.
             i += if wide { 2 } else { 1 };
         }
-        let windows = hardware::windows(program, self.resources).map_err(|e| (e, None))?;
-        for (i, window) in windows.into_iter().enumerate() {
-            if let Some(r) = window {
-                let cache = if i == 1 { Cache::WriteCombining } else { Cache::Uncached };
-                let mapping = mmio::map_resource(r.address, r.bytes, cache)
-                    .map_err(|e| (Error::Busy, Some(e)))?;
-                self.mappings[i] = Some(mapping);
-            }
-        }
+        self.map_windows(program)?;
         // Preserve all other command bits. Actual readback precedes any port
         // exposure; a possible write failure retains the same Claim on error.
         pci::Write::new(bdf, 4, 2, (self.original_command | 6) as u32)
@@ -133,6 +133,33 @@ impl Claim {
             return Err(invalid());
         }
         self.enabled = true;
+        Ok(())
+    }
+    // The active GSP must keep DMA enabled. Read the original configuration
+    // and borrow the predecessor's sizes. Never write PCI command or probe BARs.
+    unsafe fn adopt(
+        &mut self, program: &Program<'_>, record: &WarmGpu,
+    ) -> core::result::Result<(), (Error, Option<resources::Error>)> {
+        let bdf = self.facts.bdf();
+        record.validate_pci(bdf, self.facts.identity(), self.original_command,
+            Self::bar_config(bdf)).map_err(|e| (e, None))?;
+        self.resources = record.bars.map(|[address, bytes]| (bytes != 0).then_some(Range { address, bytes }));
+        self.map_windows(program)?;
+        self.enabled = true;
+        Ok(())
+    }
+    unsafe fn map_windows(
+        &mut self, program: &Program<'_>,
+    ) -> core::result::Result<(), (Error, Option<resources::Error>)> {
+        let windows = hardware::windows(program, self.resources).map_err(|e| (e, None))?;
+        for (i, window) in windows.into_iter().enumerate() {
+            if let Some(r) = window {
+                let cache = if i == 1 { Cache::WriteCombining } else { Cache::Uncached };
+                let mapping = mmio::map_resource(r.address, r.bytes, cache)
+                    .map_err(|e| (Error::Busy, Some(e)))?;
+                self.mappings[i] = Some(mapping);
+            }
+        }
         Ok(())
     }
     /// Immutable original hardware facts, checked against actual PCI identity.
@@ -214,6 +241,8 @@ unsafe impl Pci for Configuration<'_> {
 }
 
 mod restore;
+mod warm;
+pub use warm::WarmGpu;
 /// Actual system/PCI/RTC bootstrap resource producer over the existing Step.
 pub use restore::{Checkpoint, Restore};
 
@@ -230,3 +259,27 @@ pub mod channels;
 /// Original access-counter clear Step over a retained native channel.
 pub(crate) mod counter_clear;
 pub(crate) mod slots;
+
+#[cfg(test)]
+mod warm_tests {
+    use super::*;
+    #[test]
+    fn replacement_requires_the_original_live_pci_function_and_apertures() {
+        let mut saved = WarmGpu { bdf: 8, identity: 0x123410de,
+            config: [0x80000000, 0xc, 0x10, 0, 0, 0], ..Default::default() };
+        saved.bars[0] = [0x80000000, 1 << 24];
+        saved.bars[1] = [0x1000000000, 1 << 35];
+        let check = |id, command, bars| saved.validate_pci(8, id, command, bars);
+        assert!(check(saved.identity, 6, saved.config).is_ok());
+        assert!(check(saved.identity ^ 1, 6, saved.config).is_err());
+        assert!(check(saved.identity, 2, saved.config).is_err());
+        let mut moved = saved.config;
+        moved[2] += 1;
+        assert!(check(saved.identity, 6, moved).is_err());
+        let mut data = [0u64; 1024];
+        saved.write(&mut data).unwrap();
+        assert_eq!(WarmGpu::read(&data), Ok(saved));
+        data[0] ^= 1;
+        assert!(WarmGpu::read(&data).is_err());
+    }
+}

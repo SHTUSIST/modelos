@@ -156,6 +156,12 @@ pub struct Upload<'c> {
 impl<'c> Upload<'c> {
     /// Admission and allocation share these asks; zero RAM borrows staging.
     pub(crate) fn room_asks(body: &mut Body) -> Result<[(Tier, memory::Ask); 4]> {
+        if !body.inherited.is_empty() {
+            return Ok([(Tier::Vram, memory::Ask::kv(0, LARGE)); 4]);
+        }
+        // A body admitted without staging must either still own the grants
+        // or rejoin its parked Upload. Never synthesize a second initializer.
+        if body.count == 0 { return Err(Error::State); }
         let bytes = [
             super::large(body.source(0).bytes)?,
             super::large(body.source(1).bytes)?,
@@ -364,6 +370,13 @@ impl<'c> Upload<'c> {
                     let mut found = alloc::vec::Vec::new();
                     found.try_reserve_exact(body.pieces(i as u32).count() + 2 * memory::state::kv::KV_EXTENTS)
                         .map_err(|_| Error::Capacity)?;
+                    // Adopt each untouched extent exactly once. The grants left
+                    // in Body on failure retire there, adopted grants retire here.
+                    let n = body.inherited.iter().take_while(|(part, _)| *part == i).count();
+                    for (_, id) in body.inherited.drain(..n) {
+                        (*this.slots.add(at + found.len())).adopt(id);
+                        found.push(id);
+                    }
                     for (tier, ask) in asks[2 * i..2 * i + 2].iter().copied().filter(|(_, ask)| ask.bytes != 0) {
                         let (ids, count) = objects::with_memory(|memory| {
                             memory::state::kv::reserve_extents(memory, tier, Kind::Tensor, ask.bytes, LARGE)

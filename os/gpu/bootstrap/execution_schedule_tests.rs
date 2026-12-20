@@ -206,6 +206,7 @@ fn resumed_queue_preserves_positions_and_drains_every_control() {
     for i in 0..2 {
         let mut w = [0u64; 36];
         w[..10].copy_from_slice(&[2, 1, 2, 3, 4, 7 + i as u64, 0xcec0, 29, 0x10000, 65536]);
+        w[12] = state.ring + 0x31000 + 4096 * i as u64;
         w[27..].copy_from_slice(&[1024, 8192, 0, 4096, 4096, 65536, 65536, 0xcab5, 1]);
         tape.extend(tape_record(30, &words(&w)));
         state.groups[i] = 10 + i as u32;
@@ -239,7 +240,7 @@ fn resumed_queue_preserves_positions_and_drains_every_control() {
     let swapped = b.runlists().with_priority(|at| if at == 0 { High } else { Low });
     for i in 0..15 {
         if i == 5 {
-            let saved = b.record((5, 5), &[Cursor::FRESH; 2]).unwrap();
+            let mut saved = b.record((5, 5), &[Cursor::FRESH; 2]).unwrap();
             assert_eq!((saved.tx, saved.rx, saved.next_sequence), (5, 5, 705));
             assert_eq!(b.checkpoint(&[Cursor::FRESH]), Err(Error::Invalid));
             let used = Cursor { put: 1, ..Cursor::FRESH };
@@ -252,7 +253,14 @@ fn resumed_queue_preserves_positions_and_drains_every_control() {
             drop(b);
             let (clock, pci, [tx, rx, copy]) = owners.next().unwrap();
             let ports = unsafe { Mapped::after_resources(&mmio, &bars, &rams, clock, pci).resume_at(saved.tx, saved.rx) };
-            b = unsafe { Booted::resume(Program::parse(&tape).unwrap(), ports, tx, rx, copy, &saved) }.unwrap();
+            let program = Program::parse(&tape).unwrap();
+            saved.cursors[0] = used;
+            let check = || unsafe { program.contexts()[0].check_drained(&rams, used) };
+            assert_eq!(check(), Err(Error::Invalid));
+            rams[0].write_bytes(0x3108c, &used.put.to_le_bytes()).unwrap();
+            assert_eq!(check(), Ok(()));
+            b = unsafe { Booted::resume_drained(program, ports, tx, rx, copy, &saved) }.unwrap();
+            assert_eq!(b.hardware.positions(saved.ring), Ok((5, 5)));
         }
         if i == 10 {
             assert_eq!(b.checkpoint(&[Cursor::FRESH; 2]).unwrap().tx, 10);

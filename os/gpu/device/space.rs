@@ -111,6 +111,10 @@ struct State<'a> {
         [Option<crate::gpu::bootstrap::identity::Allocation>; crate::gpu::runlist::Runlists::MAX],
     bindings: [Option<crate::gpu::fault::Binding>; crate::gpu::runlist::Runlists::MAX],
     counter: CounterState,
+    compute_saved: crate::gpu::page_tables::Vacancies,
+    bar_saved: crate::gpu::page_tables::Vacancies,
+    retiring: u8,
+    retire_fence: Option<u64>,
 }
 /// Sampling follows the counter clear: the owner's mapping change sets `Off`,
 /// which also voids a clear still in flight, so only an unchanged clear arms.
@@ -659,6 +663,10 @@ impl Space<'static> {
             channels: core::array::from_fn(|at| booted.channel_allocation(at)),
             bindings: [None; crate::gpu::runlist::Runlists::MAX],
             counter: CounterState::Off,
+            compute_saved: Default::default(),
+            bar_saved: Default::default(),
+            retiring: 0,
+            retire_fence: None,
         });
         let mut space = Self { metadata, state };
         let result = space.prepare(restore);
@@ -726,6 +734,9 @@ impl<'a> Space<'a> {
             &[s.domain.protected()],
             |range| addresses.exclude(range),
         )?;
+        s.compute_saved = s.tables.as_ref().unwrap().save_vacancies(
+            s.mmu.as_mut().unwrap(), &[s.domain.protected()],
+        )?;
         s.addresses = Some(addresses);
         objects::with_memory(|memory| memory.add_range(Tier::Vram, s.owner.vram()))?;
         // The separate BAR1 instance/PDB is observed through the same retained
@@ -736,8 +747,42 @@ impl<'a> Space<'a> {
         let aperture = restore.claim.unwrap().resource(1).ok_or(memory::Error::Missing)?;
         s.bar_cpu = Some(mmio::map_resource(aperture.address, aperture.bytes, mmio::Cache::WriteCombining)?);
         s.bar_tables = Some(PageTables::new(root, Range { address: 0, bytes: aperture.bytes }));
+        s.bar_saved = s.bar_tables.as_ref().unwrap().save_vacancies(hw, &[])?;
         s.bar_pending = Some(s.bar_tables.as_ref().unwrap().prepare_bar(hw, Tier::Vram, s.owner.vram())?);
         Ok(())
+    }
+    /// Discard runtime translations while this owner still holds *all*
+    /// original pins. Never touch inherited leaves or release a page before
+    /// its root's invalidation has actually completed.
+    pub(super) unsafe fn retire(&mut self) -> memory::Result<bool> {
+        use crate::gpu::page_tables::Hardware;
+        let s = &mut *self.state;
+        let hw = s.mmu.as_mut().ok_or(memory::Error::Missing)?;
+        if s.bar_pending.is_some() { return Err(memory::Error::Uncertain); }
+        if s.retiring == 0 {
+            if !hw.idle() { return Ok(false); }
+            if let Some(events) = s.events.as_mut() {
+                if !events.stop(hw)? { return Ok(false); }
+            }
+            s.retiring = 1;
+        }
+        if let Some(fence) = s.retire_fence {
+            if !hw.completed(&fence)? { return Ok(false); }
+            s.retire_fence = None;
+            s.retiring += 1;
+        }
+        let (saved, root) = match s.retiring {
+            1 => (&s.compute_saved, s.tables.as_ref().unwrap().root()),
+            2 => (&s.bar_saved, s.bar_tables.as_ref().unwrap().root()),
+            3 if s.events.is_some() => {
+                let events = s.events.as_ref().unwrap();
+                (&events.saved, events.root())
+            }
+            _ => return Ok(true),
+        };
+        saved.detach(hw)?;
+        s.retire_fence = Some(hw.invalidate(root)?);
+        Ok(false)
     }
     /// The owner has stopped mapping work and holds every Space alias.
     pub(crate) unsafe fn handoff_idle(&mut self) -> bool {

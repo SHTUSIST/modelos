@@ -474,6 +474,7 @@ pub mod residency;
 /// Real mapped tensor upload on the original GPU transport.
 pub(crate) mod timing;
 pub mod upload;
+pub(crate) mod retention;
 
 /// Original module relocation and actual code-upload fence.
 pub mod code;

@@ -112,7 +112,10 @@ async def serve(args, settings, directory):
 
     # Bind before reserving the GPU, so a port conflict cannot boot a guest.
     async with await asyncio.start_server(relay, args.host, args.port, start_serving=False) as server:
-        with build_locks(paths['build']), launch(['qemu-system-x86_64'], directory / 'guest',
+        from eval.live import serving
+        lease = (serving(paths['build'], Path(settings['disk']).parent)
+                 if os.environ.get("MODELOS_WARM") == "1" else build_locks(paths['build']))
+        with lease, launch(['qemu-system-x86_64'], directory / 'guest',
                     timing_disk=settings['disk'], firmware_disk=settings['disk'], nvme=True,
                     profile=args.profile, role_memory_mib=settings.get('required_memory_mib'),
                     data_disks=[row['path'] for row in settings.get('model_disks', [])]) as vm:
@@ -166,6 +169,9 @@ def main():
     parser.add_argument('--evidence-root', type=Path, default=paths['jobs'])
     parser.add_argument('--dry-run', action='store_true', help='Print the launch plan without creating files or launching a VM')
     args = parser.parse_args()
+    if os.environ.get("MODELOS_WARM") == "1" and (
+            args.image.resolve() != (paths['build'] / 'build-done.json').resolve() or args.model_disk is not None):
+        parser.error("warm replacement requires the canonical boot receipt and its original model disks")
     if not 1 <= args.port <= 65535 or (args.memory_mib is not None and args.memory_mib <= 0) or not all(0 < v < float('inf') for v in (args.startup_timeout, args.shutdown_timeout)):
         parser.error('Port must be 1..65535; memory and timeouts must be positive and finite')
     if args.restart_command and not args.watchdog:

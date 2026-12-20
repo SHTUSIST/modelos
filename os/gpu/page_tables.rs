@@ -127,6 +127,23 @@ fn child(entry: u64, alignment: u64) -> Result<Location, Error> {
     Ok(at(tier, entry & (ADDRESS | (PAGE - alignment))))
 }
 
+/// Empty directory slots in inherited pages, recorded before ModelOS installs
+/// any runtime mapping. A subtree we create has exactly one link here. Restore
+/// that link while all its page-table slabs are still pinned, then invalidate
+/// the corresponding root before the next image can reuse the slabs.
+#[derive(Default)]
+pub(crate) struct Vacancies(alloc::vec::Vec<(Location, u64)>);
+impl Vacancies {
+    pub(crate) fn detach(&self, hw: &mut impl Hardware) -> Result<(), Error> {
+        for &(slot, original) in &self.0 {
+            if hw.read(slot)? != original {
+                hw.write(slot, original)?;
+            }
+        }
+        hw.flush()
+    }
+}
+
 /// A managed user-VA interval excludes firmware/server reserved addresses.
 /// Placement and batch membership can change every round. Only the root and
 /// hardware format are inherited from bring-up. Aligned whole objects use
@@ -168,7 +185,25 @@ impl<const TABLES: usize> PageTables<TABLES> {
         &self,
         hw: &mut H,
         excluded: &[Range],
+        visit: impl FnMut(Range) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.walk_directories(hw, excluded, visit, |_, _| Ok(()))
+    }
+    pub(crate) fn save_vacancies(
+        &self, hw: &mut impl Hardware, excluded: &[Range],
+    ) -> Result<Vacancies, Error> {
+        let mut saved = Vacancies::default();
+        self.walk_directories(hw, excluded, |_| Ok(()), |slot, word| {
+            saved.0.try_reserve(1).map_err(|_| Error::Capacity)?;
+            saved.0.push((slot, word));
+            Ok(())
+        })?;
+        Ok(saved)
+    }
+    fn walk_directories<H: Hardware>(
+        &self, hw: &mut H, excluded: &[Range],
         mut visit: impl FnMut(Range) -> Result<(), Error>,
+        mut vacant: impl FnMut(Location, u64) -> Result<(), Error>,
     ) -> Result<(), Error> {
         fn walk<H: Hardware>(
             hw: &mut H,
@@ -178,6 +213,7 @@ impl<const TABLES: usize> PageTables<TABLES> {
             managed: Range,
             excluded: &[Range],
             visit: &mut impl FnMut(Range) -> Result<(), Error>,
+            vacant: &mut impl FnMut(Location, u64) -> Result<(), Error>,
         ) -> Result<(), Error> {
             let shift = [56, 47, 38, 29, 21][depth];
             let (count, stride) = if depth == 0 {
@@ -217,13 +253,19 @@ impl<const TABLES: usize> PageTables<TABLES> {
                         start,
                         managed,
                         excluded,
-                        visit,
+                        visit, vacant,
                     )?;
+                } else {
+                    // Both halves of an empty PD0 are ours. Retain PCF bits
+                    // in invalid firmware descriptors rather than zeroing them.
+                    for j in i * stride..(i + 1) * stride {
+                        vacant(at(table.tier, table.address + j as u64 * 8), entries[j])?;
+                    }
                 }
             }
             Ok(())
         }
-        walk(hw, self.root, 0, 0, self.managed, excluded, &mut visit)
+        walk(hw, self.root, 0, 0, self.managed, excluded, &mut visit, &mut vacant)
     }
     fn allocate_table<const O: usize, const R: usize, H: Hardware>(
         &mut self,
@@ -721,24 +763,10 @@ mod tests {
     }
     fn setup() -> (ObjectMemory<32, 64>, PageTables<16>, Device, Quiescent) {
         let mut m = ObjectMemory::new(77);
-        m.add_range(
-            Tier::Vram,
-            Range {
-                address: 0x100000,
-                bytes: 0x100000,
-            },
-        )
-        .unwrap();
-        let pt = PageTables::new(
-            at(Tier::Vram, 0x80000),
-            Range {
-                address: 0x4000000,
-                bytes: 0x800000,
-            },
-        );
-        (m, pt, Device::new(), unsafe {
-            Quiescent::after_work_fence()
-        })
+        m.add_range(Tier::Vram, Range { address: 0x100000, bytes: 0x100000 }).unwrap();
+        let managed = Range { address: 0x4000000, bytes: 0x800000 };
+        let pt = PageTables::new(at(Tier::Vram, 0x80000), managed);
+        (m, pt, Device::new(), unsafe { Quiescent::after_work_fence() })
     }
     fn large_word(hw: &Device, root: u64, va: u64) -> (u64, u64) {
         let mut table = root;
@@ -746,23 +774,34 @@ mod tests {
             let index = (va >> shift) & if depth == 0 { 1 } else { 511 };
             let word = hw.words[&(Tier::Vram as u32, table + index * 8)];
             assert_eq!(word & 7, 2); // VID directory, not a large PTE
-            table = word & 0x000f_ffff_ffff_f000;
+            table = word & ADDRESS;
         }
         let at = table + ((va >> 21) & 255) * 16;
-        (
-            hw.words[&(Tier::Vram as u32, at)],
-            hw.words[&(Tier::Vram as u32, at + 8)],
-        )
+        (hw.words[&(Tier::Vram as u32, at)], hw.words[&(Tier::Vram as u32, at + 8)])
     }
     fn small_word(hw: &Device, root: u64, va: u64) -> u64 {
-        let mut table = root;
-        for (depth, shift) in [56, 47, 38, 29].into_iter().enumerate() {
-            let index = (va >> shift) & if depth == 0 { 1 } else { 511 };
-            table = hw.words[&(Tier::Vram as u32, table + index * 8)] & 0x000f_ffff_ffff_f000;
-        }
-        let directory = hw.words[&(Tier::Vram as u32, table + ((va >> 21) & 255) * 16 + 8)];
-        let leaf = (directory & 0x000f_ffff_ffff_f000) + ((va >> 12) & 511) * 8;
+        let directory = large_word(hw, root, va).1;
+        let leaf = (directory & ADDRESS) + ((va >> 12) & 511) * 8;
         *hw.words.get(&(Tier::Vram as u32, leaf)).unwrap_or(&0)
+    }
+    #[test]
+    fn replacement_restores_empty_links_without_erasing_inherited_translations() {
+        let (mut m, mut pt, mut hw, quiet) = setup();
+        hw.ready = true;
+        let va = pt.managed.address;
+        let first = m.allocate(Kind::Program, Tier::Vram, PAGE, PAGE).unwrap();
+        let _inherited = pt.map(&mut m, &mut hw, first, va, &quiet).unwrap()
+            .finish(&mut pt, &mut hw).ok().unwrap();
+        let original = small_word(&hw, pt.root.address, va);
+        let mut successor = PageTables::<16>::new(pt.root, pt.managed);
+        let saved = successor.save_vacancies(&mut hw, &[]).unwrap();
+        let second = m.allocate(Kind::Program, Tier::Vram, PAGE, PAGE).unwrap();
+        let _added = successor.map(&mut m, &mut hw, second, va + LARGE, &quiet).unwrap()
+            .finish(&mut successor, &mut hw).ok().unwrap();
+        assert_ne!(small_word(&hw, pt.root.address, va + LARGE), 0);
+        saved.detach(&mut hw).unwrap();
+        assert_eq!(large_word(&hw, pt.root.address, va + LARGE), (0, 0));
+        assert_eq!(small_word(&hw, pt.root.address, va), original);
     }
     // Both page sizes cover the same Image-sized body and unaligned tail.
     #[test]

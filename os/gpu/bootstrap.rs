@@ -116,7 +116,30 @@ impl Context {
         pending: (&'a Lease, &'a mut [Pending]),
         at: Cursor,
     ) -> core::result::Result<Channel<'a>, (Error, Bar<'a>, (&'a Lease, &'a mut [Pending]))> {
+        self.inherit_checked(ram, doorbell, pending, at, false)
+    }
+    // Only the drained registry may carry a nonzero put past retirement of
+    // its release words. Never reinterpret such a cursor as a fresh channel.
+    pub(in crate::gpu) unsafe fn check_drained(&self, ram: &[Ram<'_>], at: Cursor) -> Result<()> {
+        if at.release_pa != 0 || at.release_value != 0 || at.put as usize >= self.fifo_entries() {
+            return Err(Error::Invalid);
+        }
+        let pa = self.words[12];
+        let r = ram.iter().find(|r| r.physical.contains(pa, PAGE)).ok_or(Error::Missing)?;
+        let userd = r.cpu.as_ptr().cast::<u8>().add((pa - r.physical.address) as usize);
+        if pa & 4095 != 0 || !userd.cast::<u32>().is_aligned()
+            || ptr::read_volatile(userd.add(0x8c).cast::<u32>()) != at.put
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    pub(in crate::gpu) unsafe fn inherit_checked<'a>(
+        &self, ram: &[Ram<'a>], doorbell: Bar<'a>,
+        pending: (&'a Lease, &'a mut [Pending]), at: Cursor, drained: bool,
+    ) -> core::result::Result<Channel<'a>, (Error, Bar<'a>, (&'a Lease, &'a mut [Pending]))> {
         let valid = (|| {
+            if drained { self.check_drained(ram, at)?; }
             let cpu = |pa: u64, n: u64| -> Result<*mut u8> {
                 let r = ram
                     .iter()
@@ -129,7 +152,7 @@ impl Context {
                     .add((pa - r.physical.address) as usize))
             };
             if at.put as usize >= self.fifo_entries()
-                || (at != Cursor::FRESH && (at.release_pa == 0 || at.release_pa & 3 != 0))
+                || (!drained && at != Cursor::FRESH && (at.release_pa == 0 || at.release_pa & 3 != 0))
             {
                 return Err(Error::Invalid);
             }
@@ -145,7 +168,7 @@ impl Context {
             // Bootstrap leaves put at 0. A resumed context continues at its
             // recorded put once the release of the Op before it reads back.
             if ptr::read_volatile(userd.add(0x8c / 4)) != at.put
-                || (at != Cursor::FRESH
+                || (!drained && at != Cursor::FRESH
                     && ptr::read_volatile(cpu(at.release_pa, 4)?.cast::<u32>()) != at.release_value)
             {
                 return Err(Error::Busy);

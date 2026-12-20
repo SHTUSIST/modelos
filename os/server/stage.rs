@@ -114,6 +114,12 @@ pub enum Refusal {
 }
 
 impl Connection {
+    #[cfg(any(test, feature = "kernel"))]
+    pub(crate) fn drained(&self) -> bool {
+        !self.used || (self.unsent.is_empty() && self.live == 0 && self.text_id == 0
+            && (self.phase == Phase::Lost || (self.phase == Phase::Head && self.have == 0)))
+    }
+
     /// Reservation still waiting for admission on this retained wire.
     pub fn pending_state_tokens(&self) -> Option<u64> {
         (self.used && ((self.phase == Phase::Adopt && self.live == 0)
@@ -322,14 +328,19 @@ fn serve(live: &mut Live, now: u64) -> bool {
     }
     // Poll is a status-only operation. A successful zero must reach accept
     // even when no connection has ever been admitted.
+    use crate::engine::boot::Handoff;
+    let draining = matches!(live.engine.handoff, Handoff::Draining | Handoff::Drained);
+    if draining { live.engine.handoff = Handoff::Draining; }
     if unsafe { crate::net::stack::poll(now) }.is_err() {
         return false;
     }
     let mut moved = 0;
-    let accepted = crate::server::serve::accept(connections, *session);
+    // Never lose a batch suffix between two live rows. Complete work
+    // already held on the wire, including partial control replies.
+    let accepted = if draining { 0 } else { crate::server::serve::accept(connections, *session) };
     *session = session.wrapping_add(accepted as u64);
     moved += accepted;
-    if let Ok(read) = crate::server::serve::read(connections, now) {
+    if let Ok(read) = crate::server::serve::read_buffered(connections, now, draining) {
         moved += read;
     }
     // A client that went away stops its Requests, as vLLM and SGLang abort
@@ -497,6 +508,11 @@ fn serve(live: &mut Live, now: u64) -> bool {
         crate::net::reclaim_idle,
     );
     if admitted_any { live.engine.activation_turn(now, true); }
+    if draining && connections.iter().all(Connection::drained)
+        && unsafe { crate::net::stack::replies_drained() }
+    {
+        live.engine.handoff = Handoff::Drained;
+    }
     moved != 0
 }
 

@@ -440,6 +440,9 @@ pub struct ObjectMemory<const O: usize, const R: usize> {
     holds: [(u64, u64); HOLDS],
     shares: alloc::vec::Vec<(u64, u64)>,
     acting: u64,
+    // Unclaimed, firmware-preserved VRAM and opaque provenance. The first
+    // reservation that can overwrite any byte invalidates the whole extent.
+    pub(crate) preserved_vram: Option<alloc::vec::Vec<(Range, [u64; 8])>>,
 }
 impl<const O: usize, const R: usize> ObjectMemory<O, R> {
     pub const fn new(namespace: u64) -> Self {
@@ -451,6 +454,7 @@ impl<const O: usize, const R: usize> ObjectMemory<O, R> {
             holds: [(0, 0); HOLDS],
             shares: alloc::vec::Vec::new(),
             acting: 0,
+            preserved_vram: None,
         }
     }
     /// The Instance the owner acts for now: Objects allocated from here on
@@ -625,7 +629,15 @@ impl<const O: usize, const R: usize> ObjectMemory<O, R> {
             .position(|e| e.object.is_none())
             .ok_or(Error::Capacity)
     }
+    fn invalidate_preserved(&mut self, tier: Tier, range: Range) {
+        if tier == Tier::Vram {
+            if let Some(rows) = &mut self.preserved_vram {
+                rows.retain(|(saved, _)| !saved.overlaps(range));
+            }
+        }
+    }
     fn insert(&mut self, at: usize, kind: Kind, bytes: u64, location: Location) -> ObjectId {
+        self.invalidate_preserved(location.tier, Range { address: location.address, bytes });
         let id = ObjectId {
             namespace: self.namespace,
             slot: at as u32,
@@ -777,6 +789,7 @@ impl<const O: usize, const R: usize> ObjectMemory<O, R> {
         within: Option<Range>,
     ) -> Result<Move> {
         let range = self.pools[tier as usize].take(object.bytes, alignment, within)?;
+        self.invalidate_preserved(tier, range);
         let destination = Location {
             tier,
             address: range.address,

@@ -208,7 +208,8 @@ impl<S: BlockQueue> System<S> {
         self.extent = metadata.add(extent_at).cast::<SourceExtent>();
         self.extent.write(partition.extent());
         let storage = core::slice::from_raw_parts_mut(metadata.cast::<Slot>(), count);
-        let scope = objects::with_memory(|memory| Scope::import(memory, catalogue, storage));
+        let pins = super::handoff::take_reservations(&catalogue)?;
+        let scope = objects::with_memory(|memory| Scope::import_retained(memory, catalogue, storage, pins));
         match scope {
             Ok(scope) => self.scope = Some(scope),
             Err((_, scope)) => {

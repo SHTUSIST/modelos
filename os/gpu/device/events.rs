@@ -42,6 +42,7 @@ pub struct Events {
     rings: MemoryRegion<CoherentRam>,
     tables: PageTables<{ objects::RANGES }>,
     mapping: Option<PendingWindow<u64>>,
+    pub(super) saved: crate::gpu::page_tables::Vacancies,
     faults: Option<FaultBuffer<'static>>,
     counters: Option<access::Buffer<'static>>,
     counts: Counts,
@@ -62,12 +63,22 @@ impl Events {
         let rings = MemoryRegion::allocate(crate::memory::Kind::Program, 2 << 20, 2 << 20)?;
         core::ptr::write_bytes(rings.pointer(), 0, rings.physical().bytes as usize);
         fence(Ordering::SeqCst);
+        let saved = tables.save_vacancies(port, &[])?;
         let mapping = tables.prepare_bar(port, Tier::Ram, rings.physical())?;
         Ok(Self {
-            rings, tables, mapping: Some(mapping), faults: None, counters: None,
+            rings, tables, saved, mapping: Some(mapping), faults: None, counters: None,
             counts: Counts::default(), reported: false,
         })
     }
+    /// Quiesce both writers. A partially programmed ring has no drain
+    /// proof, so a failed setup must keep every mapping through cold reset.
+    pub(super) fn stop(&mut self, port: &mut impl Registers) -> Result<bool> {
+        if self.mapping.is_some() { return Err(Error::Uncertain); }
+        let faults = self.faults.as_mut().ok_or(Error::Uncertain)?;
+        let counters = self.counters.as_mut().ok_or(Error::Uncertain)?;
+        Ok(faults.stop(port)? == Progress::Stopped && counters.stop(port)?)
+    }
+    pub(super) fn root(&self) -> crate::memory::Location { self.tables.root() }
     /// Notification producer only; fault service keeps its original lifecycle.
     pub fn pause(&mut self, port: &mut impl Registers) -> Result<bool> {
         match self.counters.as_mut() {

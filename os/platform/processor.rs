@@ -313,12 +313,20 @@ pub unsafe fn role_core_init(slot: u32) {
     // is available. Processor startup never aliases the linker template.
 }
 
-/// `role_start_aps`: calibrate the TSC, then wake every other core and park it.
+/// Calibrate on cold boot only. A successor uses the retained PIT reading.
+///
+/// # Safety
+/// Once on the BSP in ring zero after RAM admission, with exclusive PIT access.
+pub unsafe fn init_clock() {
+    if envelope::ticks_per_second() == 0 { calibrate_tsc(); }
+}
+
+/// Establish the clock, then wake and park every other core.
 ///
 /// # Safety
 /// Once, on the boot core, after `role_core_init(0)`.
 pub unsafe fn role_start_aps() {
-    calibrate_tsc();
+    init_clock();
     let madt = match super::acpi::find(*b"APIC").filter(|table| table.len() >= 44) {
         Some(madt) => madt,
         None => {
@@ -396,6 +404,45 @@ pub unsafe fn role_start_aps() {
     RELEASED.store(1, Ordering::Release);
 }
 
+// A one-way transition. One denotes the BSP, then each AP adds itself
+// once after leaving the worker loop with interrupts disabled.
+static STOPPED: AtomicU32 = AtomicU32::new(0);
+
+/// Put all application processors into wait-for-SIPI before the BSP
+/// discards their stacks, code and translations. Do not restart work on
+/// failure: some APs may have already stopped.
+///
+/// # Safety
+/// Called once on the BSP after all CPU submissions and DMA are drained,
+/// with interrupts disabled. No later cache rendezvous may use this topology.
+pub unsafe fn stop_aps() -> crate::Result<()> {
+    let hz = envelope::ticks_per_second();
+    if hz == 0 || core_slot() != Some(0) { return Err(crate::Error::State); }
+    let deadline = envelope::tsc().checked_add(hz).ok_or(crate::Error::State)?;
+    let count = CPUS.load(Ordering::Acquire) as usize;
+    if count == 1 { return Ok(()); }
+    STOPPED.store(1, Ordering::Release);
+    for i in 1..count {
+        send_ipi(APIC_IDS[i], 0xf1, deadline)?;
+    }
+    while STOPPED.load(Ordering::Acquire) as usize != count {
+        if envelope::tsc() >= deadline { return Err(crate::Error::Engine); }
+        core::hint::spin_loop();
+    }
+    for i in 1..count {
+        send_ipi(APIC_IDS[i], 0xc500, deadline)?;
+    }
+    delay_us(10_000);
+    for i in 1..count {
+        send_ipi(APIC_IDS[i], 0x8500, deadline)?;
+    }
+    while apic_read(LAPIC_ICR_LOW) & (1 << 12) != 0 {
+        if envelope::tsc() >= deadline { return Err(crate::Error::Engine); }
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
 /// Send one ICR command to `id`, high half first.
 unsafe fn send_ipi(id: u8, command: u32, deadline: u64) -> crate::resources::Result<()> {
     while apic_read(LAPIC_ICR_LOW) & (1 << 12) != 0 {
@@ -468,9 +515,12 @@ pub unsafe extern "C" fn role_ap_entry(slot: u32) -> ! {
     }
     core::arch::asm!("mov {}, cr3", in(reg) physical(role_pml4.as_ptr().cast()),
         options(nostack, preserves_flags));
-    loop {
+    while STOPPED.load(Ordering::Acquire) == 0 {
         ap_idle(slot);
     }
+    core::arch::asm!("cli", options(nostack));
+    STOPPED.fetch_add(1, Ordering::AcqRel);
+    halt()
 }
 
 // The fence's own generation word: an AP acknowledges the generation it saw.
@@ -595,12 +645,9 @@ mod tests {
         use crate::platform::wait::arch;
         arch::reset(0, 0);
         unsafe { super::ap_idle(31) };
-        assert_eq!(arch::snapshot().monitors, 1);
-        assert_eq!(arch::snapshot().sleeps, 1);
-        assert_eq!(
-            arch::snapshot().watched,
-            super::CACHE_TLB.request.as_ptr().cast_const()
-        );
+        let first = arch::snapshot();
+        assert_eq!((first.monitors, first.sleeps), (1, 1));
+        assert_eq!(first.watched, super::CACHE_TLB.request.as_ptr().cast_const());
         arch::set_available(false);
         unsafe { super::ap_idle(31) };
         assert_eq!(arch::snapshot().pauses, 1);

@@ -16,27 +16,9 @@ mod image_stage {
     use std::vec;
     use std::vec::Vec;
 
-    // The Instance registry is one process-wide list and the allocator port
-    // behind it is shared, so two stages that create an Instance cannot run
-    // at once: whoever finishes last would find the other's Entry.
-    /// The pool AND the owner registry are one process-wide state: an
-    /// Instance this test registers is visible to `registry_tests` and to
-    /// `platform::objects`, so all three take the pool's lock.
-    use crate::platform::objects::SERIAL;
-
-    // An isolated boot test must supply its own RAM, rather than depend on
-    // a registry test having happened to provision this process first. The
-    // canonical test pool retains the range, so its host backing stays live.
-    fn provision_ram() {
-        let bytes = std::boxed::Box::leak(vec![0u64; (16 << 20) / 8].into_boxed_slice());
-        unsafe {
-            crate::platform::objects::with_memory(|memory| memory.add_range(crate::memory::Tier::Ram, crate::memory::Range {
-                address: bytes.as_mut_ptr() as u64,
-                bytes: (bytes.len() * 8) as u64,
-            }))
-            .unwrap();
-        }
-    }
+    // One isolated allocator pool owns both the registry lock and the RAM
+    // backing the two boot tests. Drop it only after unregistering the Image.
+    use crate::platform::objects::HostPool;
 
     fn put_u32(at: usize, v: u32, out: &mut [u8]) {
         out[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -54,70 +36,31 @@ mod image_stage {
         const DIRECTORY: u64 = 16384;
         let mut page = [0u8; 4096];
         page[0..8].copy_from_slice(b"MOSNAT01");
-        put_u32(8, 2, &mut page);
-        put_u32(12, 4096, &mut page);
-        put_u64(16, DISK, &mut page);
-        put_u64(24, 4096, &mut page); // weights offset
-        put_u64(32, 4096, &mut page); // weights bytes
-        put_u64(40, 8192, &mut page); // rope offset
-        put_u64(48, 4096, &mut page); // rope bytes
-        put_u64(56, 12288, &mut page); // programs offset
-        put_u64(64, 4096, &mut page); // programs bytes
-        put_u32(168, 1, &mut page); // tensors
-        put_u32(172, 1, &mut page); // programs
-        put_u32(176, 2, &mut page); // attention_backend
-        put_u32(180, 4, &mut page); // attention_maximum
-        let mut directory: &'static mut [u8] =
-            std::boxed::Box::leak(vec![0u8; 512].into_boxed_slice());
-        directory[0..8].copy_from_slice(b"MOSNDS01");
-        put_u32(8, 2, &mut directory);
-        put_u32(12, 120, &mut directory); // Header size
-        put_u64(16, 512, &mut directory);
-        put_u64(24, 77, &mut directory); // key
-        put_u32(32, 1, &mut directory); // family
-        put_u32(36, 8, &mut directory); // layers
-        put_u32(40, 512, &mut directory); // hidden
-        put_u32(44, 1024, &mut directory); // intermediate
-        put_u32(48, 8, &mut directory); // query_heads
-        put_u32(52, 2, &mut directory); // kv_heads
-        put_u32(56, 64, &mut directory); // head_dim
-        put_u32(60, 1000, &mut directory); // vocab
-        put_u32(64, 0x3f80_0000, &mut directory); // epsilon 1.0
-        put_u32(68, 32, &mut directory); // sequence
-        put_u32(72, 16, &mut directory); // output
-        put_u32(76, 2, &mut directory); // batch
-        put_u32(80, 4, &mut directory); // rows
-        put_u32(84, 17, &mut directory); // kv_slots
-        put_u32(88, 2, &mut directory); // attention_backend
-        put_u32(92, 4, &mut directory); // attention_maximum
-                                        // The last six Header words: name, the two counts, then the three
-                                        // table offsets.
-        put_u32(96, 216, &mut directory); // name: a string in the blob
-        put_u32(100, 1, &mut directory); // tensor_count
-        put_u32(104, 1, &mut directory); // program_count
-        put_u32(108, 120, &mut directory); // tensors: == Header size
-        put_u32(112, 160, &mut directory); // programs table
-        put_u32(116, 208, &mut directory); // strings
-                                           // One tensor in the weights range: 32x64 at two bytes each.
-        put_u32(120, 226, &mut directory); // name
-        put_u64(128, 4096, &mut directory); // offset
-        put_u64(136, 4096, &mut directory); // bytes
-        put_u32(144, 32, &mut directory); // rows
-        put_u32(148, 64, &mut directory); // columns
-                                          // One program over the programs range.
-        put_u32(160, 230, &mut directory); // role
-        put_u32(164, 234, &mut directory); // entry
-        put_u64(176, 12288, &mut directory); // offset
-        put_u64(184, 4096, &mut directory); // bytes
-        put_u32(192, 1, &mut directory); // max_sequences
-                                         // The string blob, NUL terminated. Its first byte must be NUL (the
-                                         // parser checks that offset) and no string may start there.
-        directory[208] = 0;
+        // Version, header bytes, tensor/program counts and attention settings.
+        for (at, n) in [(8, 2), (12, 4096), (168, 1), (172, 1), (176, 2), (180, 4)] {
+            put_u32(at, n, &mut page);
+        }
+        for (at, n) in [(16, DISK), (24, 4096), (32, 4096), (40, 8192), (48, 4096),
+                        (56, 12288), (64, 4096)] {
+            put_u64(at, n, &mut page);
+        }
+        let directory = std::boxed::Box::leak(vec![0u8; 512].into_boxed_slice());
+        directory[..8].copy_from_slice(b"MOSNDS01");
+        for (at, n) in [
+            (8, 2), (12, 120), // version, header size
+            (32, 1), (36, 8), (40, 512), (44, 1024), // family, layers, hidden, intermediate
+            (48, 8), (52, 2), (56, 64), (60, 1000), (64, 0x3f80_0000), // heads, vocab, epsilon
+            (68, 32), (72, 16), (76, 2), (80, 4), (84, 17), (88, 2), (92, 4), // bounds
+            (96, 216), (100, 1), (104, 1), (108, 120), (112, 160), (116, 208), // table offsets
+            (120, 226), (144, 32), (148, 64), // 32x64 tensor
+            (160, 230), (164, 234), (192, 1), // one program
+        ] { put_u32(at, n, directory); }
+        for (at, n) in [(16, 512), (24, 77), (128, 4096), (136, 4096), (176, 12288), (184, 4096)] {
+            put_u64(at, n, directory);
+        }
         directory[216..222].copy_from_slice(b"model\0");
-        directory[222..226].copy_from_slice(b"fwd\0");
-        directory[226..228].copy_from_slice(b"w\0");
-        directory[230..234].copy_from_slice(b"run\0");
-        directory[234..239].copy_from_slice(b"main\0");
+        directory[222..228].copy_from_slice(b"fwd\0w\0");
+        directory[230..239].copy_from_slice(b"run\0main\0");
         let mut suffix = vec![0u8; 8192];
         suffix[..8].copy_from_slice(b"MOSFLS01");
         for (at, value) in [(8, 11), (44, 808), (72, 112), (76, 160), (80, 208),
@@ -154,24 +97,13 @@ mod image_stage {
         }
         fn read(&mut self, offset: u64, out: &mut [u8]) -> crate::Result<()> {
             self.reads.push((offset, out.len()));
-            // Anything past the two regions is the Image's own zero tail.
-            let (start, bytes) = if offset < 4096 {
-                (self.page.as_ptr(), 4096usize)
-            } else if offset >= self.offset {
-                (self.directory.as_ptr(), self.directory.len())
+            let (data, skip) = if offset < 4096 {
+                (self.page.as_slice(), offset)
             } else {
-                return Err(crate::Error::Invalid);
+                (self.directory, offset.checked_sub(self.offset).ok_or(crate::Error::Invalid)?)
             };
-            let skip = (offset as usize)
-                - if offset < 4096 {
-                    0
-                } else {
-                    self.offset as usize
-                };
-            if skip + out.len() > bytes {
-                return Err(crate::Error::Invalid);
-            }
-            unsafe { core::ptr::copy_nonoverlapping(start.add(skip), out.as_mut_ptr(), out.len()) };
+            let start = data.get(skip as usize..).ok_or(crate::Error::Invalid)?;
+            out.copy_from_slice(start.get(..out.len()).ok_or(crate::Error::Invalid)?);
             Ok(())
         }
     }
@@ -192,12 +124,7 @@ mod image_stage {
             return Err(crate::Error::Capacity);
         }
         source.read(range.offset, &mut directory[..range.bytes as usize])?;
-        create_image(
-            page,
-            &directory[..range.bytes as usize],
-            disk_bytes,
-            crate::Policy::Deadline,
-        )
+        create_image(page, &directory[..range.bytes as usize], disk_bytes, crate::Policy::Deadline)
     }
 
     /// Register the Image declared by the transport page and common suffix.
@@ -218,14 +145,8 @@ mod image_stage {
         // runs for the Image a boot actually selects. A second copy here would
         // rebind the same component over the first, and only for the Images this
         // function happens to parse.
-        let id = crate::engine::owner::create_from_image(
-            &envelope,
-            name,
-            disk_bytes,
-            policy,
-            false,
-        )
-        .map_err(|_| crate::Error::Invalid)?;
+        let id = crate::engine::owner::create_from_image(&envelope, name, disk_bytes, policy, false)
+            .map_err(|_| crate::Error::Invalid)?;
         let mut recorded = [0u8; 256];
         recorded[..name.len()].copy_from_slice(name);
         Ok((id, recorded))
@@ -233,8 +154,7 @@ mod image_stage {
 
     #[test]
     fn the_stage_reads_the_page_then_the_directory_it_names() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        provision_ram();
+        let _pool = HostPool::new(16 << 20);
         let (page, directory, disk) = image_page();
         let mut source = OneImage {
             page,
@@ -260,8 +180,7 @@ mod image_stage {
 
     #[test]
     fn the_boot_creates_an_instance_from_a_page_and_a_directory() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        provision_ram();
+        let _pool = HostPool::new(16 << 20);
         let (page, directory, disk) = image_page();
         unsafe {
             let (id, name) = create_image(page, directory, disk, crate::Policy::Deadline)

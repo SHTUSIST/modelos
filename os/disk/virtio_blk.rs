@@ -489,6 +489,7 @@ impl ModelDisk<'static> {
         }
         let queues = core::slice::from_raw_parts_mut(pointers, count);
         // No request can be posted until every negotiated queue is initialized.
+        crate::platform::update::virtio(bdf, device.common);
         virtio::driver_ok(&mut device);
         crate::pci::command(bdf, 6, 0);
         if crate::pci::config_read(bdf, 4) & 7 != 6 {

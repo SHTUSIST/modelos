@@ -420,20 +420,10 @@ fn the_shipped_modules_are_elf_bodies_at_the_prompt_origin() {
 }
 /// One read with its own backing, as a metadata stage stages it: no bank,
 /// no arena, one `Move` from the queue's source to this buffer.
-unsafe fn one_read(
-    buffer: MemoryRegion<CoherentRam>,
-    leading: usize,
-    logical: usize,
-    transfer: u64,
-) -> Read {
+unsafe fn one_read(buffer: MemoryRegion<CoherentRam>, leading: usize, logical: usize, transfer: u64) -> Read {
     Read {
-        buffer: Some(buffer),
-        arena: PROGRAM,
-        destination: 0,
-        source: FileRange {
-            offset: leading as u64,
-            bytes: logical as u64,
-        },
+        buffer: Some(buffer), arena: PROGRAM, destination: 0,
+        source: FileRange { offset: leading as u64, bytes: logical as u64 },
         plan: Plan { leading, logical, transfer },
         zero: false,
         weight: false,
@@ -448,53 +438,32 @@ mod staging_reservation_tests {
         unsafe {
             const M: u64 = 1 << 20;
             let _pool = objects::HostPool::new(64 * M as usize);
-            let mut a = Some(MemoryRegion::allocate(crate::memory::Kind::Program, 16 * M, 2 * M).unwrap());
-            let mut b = Some(MemoryRegion::allocate(crate::memory::Kind::Program, 16 * M, 2 * M).unwrap());
-            let mut c = Some(MemoryRegion::allocate(crate::memory::Kind::Program, 16 * M, 2 * M).unwrap());
-            let mut d = Some(MemoryRegion::allocate(crate::memory::Kind::Program, 8 * M, 2 * M).unwrap());
+            let [mut a, mut b, mut c, mut d] = [16, 16, 16, 8]
+                .map(|n| Some(MemoryRegion::allocate(crate::memory::Kind::Program, n * M, 2 * M).unwrap()));
             MemoryRegion::retire_slot(&mut a).unwrap();
             MemoryRegion::retire_slot(&mut c).unwrap();
             let before = objects::with_memory(|m| m.stats(Tier::Ram));
             assert!(before.free_bytes >= 40 * M);
-            assert!(
-                objects::with_memory(|m| m.largest_free_aligned(Tier::Ram, 2 * M)).unwrap()
-                    < 24 * M
-            );
+            assert!(objects::with_memory(|m| m.largest_free_aligned(Tier::Ram, 2 * M)).unwrap() < 24 * M);
             let mut reads = [const { MaybeUninit::<Read>::uninit() }; 2];
             let reads = reads.as_mut_ptr().cast::<Read>();
             let mut prepared = 0;
             let mut waiting = None;
             let sources = [16 * M, 24 * M].map(|bytes| (0, FileRange { offset: 0, bytes }));
-            assert!(!Body::reserve_pieces(
-                reads, &mut prepared, &mut waiting, sources
-            )
-            .unwrap());
+            assert!(!Body::reserve_pieces(reads, &mut prepared, &mut waiting, sources).unwrap());
             assert_eq!(prepared, 0);
             assert_eq!(waiting.unwrap().size(), (24 * M) as usize);
-            assert_eq!(
-                objects::with_memory(|m| m.stats(Tier::Ram)),
-                before,
-                "the first admitted piece rolls back when the second cannot fit"
-            );
+            assert_eq!(objects::with_memory(|m| m.stats(Tier::Ram)), before,
+                "the first admitted piece rolls back when the second cannot fit");
             MemoryRegion::retire_slot(&mut b).unwrap();
-            assert!(Body::reserve_pieces(
-                reads, &mut prepared, &mut waiting, sources
-            )
-            .unwrap());
+            assert!(Body::reserve_pieces(reads, &mut prepared, &mut waiting, sources).unwrap());
             assert!(waiting.is_none());
             assert_eq!(prepared, 2);
             let held = core::slice::from_raw_parts_mut(reads, prepared);
             assert_eq!(held.iter().map(|r| r.buffer.as_ref().unwrap().bytes()).sum::<u64>(), 40 * M);
             assert!(held.iter().all(|r| !r.finished && r.plan.logical as u64 == r.plan.transfer));
-            assert!(matches!(
-                objects::with_memory(|m| m.allocate(
-                    crate::memory::Kind::KvBlock,
-                    Tier::Ram,
-                    24 * M,
-                    2 * M
-                )),
-                Err(crate::memory::Error::NoSpace)
-            ));
+            let extra = objects::with_memory(|m| m.allocate(crate::memory::Kind::KvBlock, Tier::Ram, 24 * M, 2 * M));
+            assert_eq!(extra, Err(crate::memory::Error::NoSpace));
             assert!(held.iter().all(|r| objects::with_memory(|m| m.get(r.buffer.as_ref().unwrap().object())).is_ok()));
             // Admission already built the exact ordered transfer targets.
             assert_eq!(held[0].source.bytes, 16 * M);
@@ -506,34 +475,16 @@ mod staging_reservation_tests {
 }
 
 mod metadata_admission_tests {
-    extern crate std;
     use super::*;
-    mod paths {
-        extern crate std;
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../tests/support/paths.rs"
-        ));
-    }
     #[test]
     fn a_cold_body_with_no_read_table_record_keeps_its_reader_and_retries_admission() {
         unsafe {
             let _host = objects::HostPool::new(64 << 20);
             let (directory, disk_bytes, _) = paths::image_directory(&paths::native_image("8b"));
-            objects::with_memory(|memory| {
-                memory.add_range(
-                    Tier::Disk,
-                    crate::memory::Range {
-                        address: 0,
-                        bytes: disk_bytes,
-                    },
-                )
-            })
-            .unwrap();
-            let source_id = objects::with_memory(|memory| {
-                memory.allocate(crate::memory::Kind::Tensor, Tier::Disk, disk_bytes, 512)
-            })
-            .unwrap();
+            let source_id = objects::with_memory(|m| {
+                m.add_range(Tier::Disk, crate::memory::Range { address: 0, bytes: disk_bytes }).unwrap();
+                m.allocate(crate::memory::Kind::Tensor, Tier::Disk, disk_bytes, 512)
+            }).unwrap();
             let pin = objects::with_memory(|memory| memory.pin(source_id)).unwrap();
             let source = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(pin));
             let mut peers = alloc::vec::Vec::new();
@@ -572,27 +523,13 @@ mod metadata_admission_tests {
             assert!(body.waiting_ram.is_some());
             assert!(!body.reserve_ram().unwrap());
             let asks: alloc::vec::Vec<_> = body.staging_room_asks().unwrap().collect();
-            assert_eq!(
-                asks.len(),
-                body.count + 1,
-                "the missing original read table is part of admission"
-            );
-            assert!(asks
-                .iter()
-                .all(|(tier, ask)| *tier == Tier::Ram && !ask.pieces));
-            assert!(objects::with_memory(
-                |m| m.room_query([Tier::Ram], None, 0, asks.iter().copied().map(Ok))
-            )
-            .unwrap().is_some());
-            assert_eq!(
-                objects::with_memory(|m| (m.stats(Tier::Ram), m.occupancy())),
-                before
-            );
-            assert_eq!(
-                body.poll(121_000_000_000),
-                Ok(false),
-                "unposted read-table admission does not quarantine device work"
-            );
+            assert_eq!(asks.len(), body.count + 1, "the missing original read table is part of admission");
+            assert!(asks.iter().all(|(tier, ask)| *tier == Tier::Ram && !ask.pieces));
+            let query = objects::with_memory(|m| m.room_query([Tier::Ram], None, 0, asks.iter().copied().map(Ok)));
+            assert!(query.unwrap().is_some());
+            assert_eq!(objects::with_memory(|m| (m.stats(Tier::Ram), m.occupancy())), before);
+            assert_eq!(body.poll(121_000_000_000), Ok(false),
+                "unposted read-table admission does not quarantine device work");
             assert!(body.failed.is_none());
             // Return only the needed original neighbour record, then reserve
             // exactly the original read table. No disk lane can accept I/O.
@@ -687,5 +624,55 @@ mod program_tests {
             MetadataLayout::new(0, usize::MAX, true),
             Err(Error::Capacity)
         ));
+    }
+}
+
+#[test]
+fn warm_weights_admit_before_disk_reads_and_release_unmapped_grants() {
+    use crate::{memory::{Kind, Range}, image::{BootSegment, NativeDirectory, Tensors, Directory, activation::retention}};
+    use alloc::boxed::Box;
+    let _pool = objects::HostPool::new(1 << 20);
+    let mut directory = Directory::graph_fixture();
+    let disk = 24576;
+    let schema = crate::image::tests::directory_bytes(|_, _, _| {});
+    directory.native = Some(NativeDirectory::embedded(schema.leak(), disk).unwrap());
+    // Two immutable payload banks, one span each, with the schema's original offsets.
+    let mut raw = alloc::vec![0; 24];
+    for v in [2u32, 2, 0, 48, 112, 176] { raw.extend(v.to_le_bytes()); }
+    for (i, bytes) in [(0u32, 2048u64), (1, 512)] {
+        raw.extend(bytes.to_le_bytes());
+        for v in [i, 1, 0, 0, 1, 0] { raw.extend(v.to_le_bytes()); }
+    }
+    for v in [0u64,2048,4096,1,0,512,8192,1] { raw.extend(v.to_le_bytes()); }
+    directory.tensors = Tensors::parse(raw.leak(), 0).unwrap();
+    unsafe {
+        let mut words = [0; 22];
+        retention::export(&mut words, &[]);
+        assert_eq!(words[1], 0);
+        words[1..].copy_from_slice(&[2, 1, 0, disk, 0, 4096, 2048, 0, 1, BANK_ALIGN, BANK_ALIGN,
+            1, 0, disk, 1, 8192, 512, 0, 1, 2 * BANK_ALIGN, BANK_ALIGN]);
+        retention::import(&words);
+        let pin = objects::with_memory(|m| {
+            m.add_range(Tier::Vram, Range { address: BANK_ALIGN, bytes: 64 * BANK_ALIGN }).unwrap();
+            m.add_range(Tier::Disk, Range { address: 0, bytes: disk }).unwrap();
+            let id = m.allocate(Kind::Tensor,Tier::Disk,disk,512).unwrap();
+            m.pin(id).unwrap()
+        });
+        let source = Box::into_raw(Box::new(pin));
+        let segment = ModelSource::Native { image: BootSegment {kind:0,device:1,physical:0,bytes:disk,sector:0,crc:0,source_device:0} };
+        let parts = Parts { source: &*source, disk: SourceDisk::without_io_fixture(disk), directory, segment,
+            model: None, instance: 3, next_step: 4 };
+        let mut body = Body::new(parts, 0).ok().unwrap();
+        body.programs.as_mut().unwrap().code = Some((0, core::mem::zeroed()));
+        assert!(body.reserve_ram().unwrap() && body.poll(1).unwrap());
+        assert!(body.staging_missing() && !body.disk_in_flight());
+        assert_eq!((body.inherited.len(), body.count), (2, 0));
+        assert!(super::super::upload::Upload::room_asks(&mut body).unwrap().iter().all(|(_, ask)| ask.bytes == 0));
+        assert!(body.retire().unwrap());
+        assert_eq!(objects::with_memory(|m| m.stats(Tier::Vram).allocated_bytes), 0);
+        drop(body);
+        let pin = *Box::from_raw(source);
+        let id = pin.object();
+        objects::with_memory(|m| { m.unpin(pin); m.free(id).unwrap(); });
     }
 }

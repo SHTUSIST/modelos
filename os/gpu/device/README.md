@@ -80,3 +80,33 @@ GPU mechanism owns neither an engine graph nor an Image allocation table.
 COPY batch storage is admitted with `dma::batch_words` before encoding. The
 encoder returns the actual word count directly; Channel still enforces the
 hardware GPFIFO entry limit before publication.
+
+## Transfer to another image in the same guest
+
+The owner first stops admission, drains every channel view and peer transfer,
+and collects outstanding GSP replies. With all other users frozen, poll
+`Restore::export_warm` on each pass. A busy return keeps the owner frozen.
+Other failures require a cold boot with the original resources still pinned.
+
+Before installing runtime mappings, the driver remembers the empty directory
+slots in the inherited compute, BAR1 and BAR2 address spaces. At export it
+disables the fault and notification writers, observes their drain, restores
+the original empty slots and waits for each root's MMU invalidation. This
+disconnects whole runtime subtrees before any of their pages can be reused.
+The bootstrap arenas and the GPU firmware remain live. This relies on the
+owner retaining exclusive use of the free intervals throughout the session.
+
+`WarmGpu` records the PCI function, BAR configuration and extents, bootstrap
+segment identity, GSP queue positions and next sequence, handles, modes,
+geometry and drained channel producer positions. Only the trusted previous
+image can establish that every shared FIFO view collected its GPU releases.
+Those words can be reused after collection. The new image checks the current
+USERD puts before posting controls and again when building the new registry.
+
+`Restore::resume` checks the sealed System catalogue and live PCI function
+without writing PCI configuration. It maps the retained windows, binds the
+GSP ring and skips the tape. Polling waits for the new schedule and a cache
+flush before the driver can serve a model. A failed warm claim cannot be
+treated as a CPU-only boot. Host tests cover the record, cursor mismatches,
+schedule replies and removal of runtime links. Only a physical device run
+can establish firmware continuity and correct post-transfer inference.

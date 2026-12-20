@@ -64,6 +64,8 @@ use crate::resources::Range;
 /// The zero page, kept for the reads that need more than the E820 ranges -
 /// the ACPI pointer, which `processor` walks to find the MADT.
 static PAGE: AtomicU64 = AtomicU64::new(0);
+// The loader's original page may itself be in usable E820 RAM.
+static mut SAVED_PAGE: [u8; 4096] = [0; 4096];
 
 /// The zero page's address, or null before the loader's copy is taken.
 pub fn boot_params() -> *const u8 {
@@ -82,6 +84,9 @@ static mut BOOT_RANGES: [Range; zero_page::E820_MAX] = [Range {
 /// One booting core, before any other reader; `physical` must point at a
 /// readable `boot_params` mapped through the direct map.
 pub(super) unsafe fn role_boot_params_store(page: *const u8) {
+    let saved = core::ptr::addr_of_mut!(SAVED_PAGE).cast::<u8>();
+    core::ptr::copy_nonoverlapping(page, saved, 4096);
+    let page = saved.cast_const();
     BOOT_ENTRIES = read_e820(page, &mut *core::ptr::addr_of_mut!(BOOT_RANGES));
     PAGE.store(page as u64, Ordering::Release);
 }

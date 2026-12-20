@@ -204,6 +204,12 @@ impl<'a> Mapped<'a> {
         if queue.physical() != address { return Err(Error::Invalid); }
         Ok(queue.positions())
     }
+    /// Verify both directions of the retained ring before any control post.
+    pub(super) fn verify_resume(&mut self, address: u64, tx: u32, rx: u32) -> Result<()> {
+        if self.queue.is_some() || self.at != (tx, rx) { return Err(Error::Invalid); }
+        self.queue = Some(self.bind(address, tx, rx)?);
+        Ok(())
+    }
     /// Stage a fresh binding using the live queue's own cursors. No writes
     /// or ownership changes until all four registers have been checked.
     pub(super) fn rebind(&mut self, address: u64) -> Result<()> {

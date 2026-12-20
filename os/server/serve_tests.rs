@@ -531,6 +531,11 @@ fn partial_batch_retries_only_its_unadmitted_suffix_while_streaming() {
     assert_eq!(c.input, original, "binary admission retains the original bytes");
     assert_eq!(body_range(&c), Some(49..81));
     assert_eq!(c.pending_state_tokens(), Some(5));
+    let mut waiting = Connection { used: true, phase: c.phase, admitted_rows: 1, count: 2, ..Connection::EMPTY };
+    assert!(!waiting.drained(), "one row remains even between live Steps");
+    waiting.phase = Phase::Body;
+    assert!(!waiting.drained(), "a buffered control reply still belongs to the predecessor");
+    assert!(Connection::EMPTY.drained());
     instance.cancel(1, occupied[0]).unwrap();
     let mut events = [None; 16];
     instance.poll_step(&mut events, 0).unwrap();

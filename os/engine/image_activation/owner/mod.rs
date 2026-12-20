@@ -369,6 +369,14 @@ impl Owner {
         { return None; }
         self.native_channels.as_ref()?.as_ref().ok()
     }
+    /// After handoff_channels established quiescence, the MMU may have a
+    /// pending export fence of its own. Never run activation in this phase.
+    pub(in crate::engine) fn warm_owners(&mut self) -> Option<(
+        &crate::gpu::device::channels::Channels<'static>,
+        &mut crate::gpu::device::space::Space<'static>,
+    )> {
+        Some((self.native_channels.as_ref()?.as_ref().ok()?, self.gpu_space.as_mut()?.as_mut().ok()?))
+    }
     pub(crate) fn creation_state(&self) -> crate::image::activation::registration::CreationState {
         use crate::image::activation::registration::CreationState;
         if !self.native_catalogue_done {

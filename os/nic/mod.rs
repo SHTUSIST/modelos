@@ -127,6 +127,7 @@ pub unsafe fn init(mac: &mut [u8]) -> Result<(), Error> {
     virtio::map_capabilities(bdf, &mut device.transport).map_err(|_| fail(1))?;
     let transport = &mut device.transport;
     let common = transport.common;
+    crate::platform::update::virtio(bdf, common);
     // Reset, and require the device to report that it finished.
     virtio::registers::write8(common, virtio::common::DEVICE_STATUS, 0);
     let mut retry = 0;

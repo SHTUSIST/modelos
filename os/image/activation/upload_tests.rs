@@ -9,26 +9,17 @@ mod paths {
 
 #[test]
 fn native_weights_keep_one_va_across_fragmented_and_mixed_tiers_on_wake() {
-    use crate::gpu::{
-        page_tables::{PageTables, Quiescent},
-        simulated::Mmu,
-    };
+    use crate::gpu::{page_tables::{PageTables, Quiescent}, simulated::Mmu};
     use crate::memory::state::transfer::MappedRange;
     use crate::memory::{AddressReservations, Location, Range};
     use std::collections::BTreeMap;
     for share in [0, 4_219_469_824] {
         let (image, _, _) = paths::image_directory(&paths::native_image("8b"));
         let directory = image.native.unwrap();
-        let weight_source = image.tensors.extent(0).unwrap();
-        let rotary_source = image.tensors.extent(1).unwrap();
-        let targets = [
-            super::super::large(weight_source.bytes).unwrap(),
-            super::super::large(rotary_source.bytes).unwrap(),
-        ];
+        let [weight_source, rotary_source] = [0, 1].map(|i| image.tensors.extent(i).unwrap());
+        let targets = [weight_source, rotary_source].map(|r| super::super::large(r.bytes).unwrap());
         assert_eq!(targets[0], 0x3d0800000);
-        let total = 0x7dc000000u64;
-        let free = 0x6f26c5000u64;
-        let largest = 0x38ce00000u64;
+        let (total, free, largest) = (0x7dc000000u64, 0x6f26c5000u64, 0x38ce00000u64);
         let mut memory = memory::ObjectMemory::<128, 256>::new(181);
         memory.add_range(Tier::Vram, Range { address: LARGE, bytes: total }).unwrap();
         memory.add_range(Tier::Ram, Range { address: 1 << 30, bytes: 64 << 30 }).unwrap();
@@ -37,8 +28,7 @@ fn native_weights_keep_one_va_across_fragmented_and_mixed_tiers_on_wake() {
         memory.free(first).unwrap();
         let stats = memory.stats(Tier::Vram);
         assert_eq!((stats.free_bytes, stats.largest_free), (free, largest));
-        let metadata = memory.allocate(Kind::Program, Tier::Ram, 4096, 4096).unwrap();
-        let command = memory.allocate(Kind::Program, Tier::Ram, 4096, 4096).unwrap();
+        let [metadata, command] = [(); 2].map(|_| memory.allocate(Kind::Program, Tier::Ram, 4096, 4096).unwrap());
         let asks = Upload::part_targets(targets, if share == 0 { u64::MAX } else { share }, [true; 2]);
         let vram = asks[0].1.bytes;
         let (weights, count) = memory::state::kv::reserve_extents(&mut memory, Tier::Vram, Kind::Tensor, vram, LARGE).unwrap();
@@ -70,56 +60,32 @@ fn native_weights_keep_one_va_across_fragmented_and_mixed_tiers_on_wake() {
             let mut maps = std::vec::Vec::new();
             for (id, lease) in ids.into_iter().zip(leases) {
                 let lease = lease.unwrap();
-                let mapping = tables
-                    .map(&mut memory, &mut hw, id, lease.range.address, &quiet)
-                    .unwrap()
-                    .finish(&mut tables, &mut hw)
-                    .ok()
-                    .unwrap();
+                let mapping = tables.map(&mut memory, &mut hw, id, lease.range.address, &quiet)
+                    .unwrap().finish(&mut tables, &mut hw).ok().unwrap();
                 assert_eq!(memory.free(id), Err(memory::Error::Busy), "original mapping pin holds its extent");
                 maps.push(mapping);
             }
             let rotary_va = addresses.reserve(targets[1], LARGE).unwrap();
-            maps.push(
-                tables.map(&mut memory, &mut hw, rotary, rotary_va.range.address, &quiet)
-                    .unwrap()
-                    .finish(&mut tables, &mut hw)
-                    .ok()
-                    .unwrap(),
-            );
+            maps.push(tables.map(&mut memory, &mut hw, rotary, rotary_va.range.address, &quiet)
+                .unwrap().finish(&mut tables, &mut hw).ok().unwrap());
             let more = [&maps[1]];
-            assert_eq!(
-                maps[1].virtual_address(),
-                maps[0].virtual_address() + maps[0].bytes()
-            );
+            assert_eq!(maps[1].virtual_address(), maps[0].virtual_address() + maps[0].bytes());
             let parts = [
-                MappedPart {
-                    source: weight_source,
-                    mapping: &maps[0],
-                    more: &more,
-                },
-                MappedPart {
-                    source: rotary_source,
-                    mapping: &maps[2],
-                    more: &[],
-                },
+                MappedPart { source: weight_source, mapping: &maps[0], more: &more },
+                MappedPart { source: rotary_source, mapping: &maps[2], more: &[] },
             ];
             let binding = crate::image::NativeBinding::new(directory, &parts);
             assert_eq!(binding.mappings().count(), 3);
-            for i in 0..directory.metadata().tensor_count {
-                let tensor = directory.tensor(i);
-                let range = binding.mapped(tensor).unwrap();
-                assert_eq!(range.bytes(), tensor.bytes);
+            for tensor in (0..directory.metadata().tensor_count).map(|i| directory.tensor(i)) {
+                assert_eq!(binding.mapped(tensor).unwrap().bytes(), tensor.bytes);
             }
             // Emulate CE bytes across the seam using the actual Copy plans and PTE walk.
             let source = memory.allocate(Kind::Tensor, Tier::Ram, 12288, 4096).unwrap();
             let source_address = memory.get(source).unwrap().location.address + 4096;
-            let source_va = addresses.reserve(12288, 4096).unwrap();
-            let source_map = tables.map(&mut memory, &mut hw, source, source_va.range.address, &quiet)
-                .unwrap().finish(&mut tables, &mut hw).ok().unwrap();
-            let alias_va = addresses.reserve(12288, 4096).unwrap();
-            let alias = tables.map(&mut memory, &mut hw, source, alias_va.range.address, &quiet)
-                .unwrap().finish(&mut tables, &mut hw).ok().unwrap();
+            let [source_map, alias] = [(); 2].map(|_| {
+                let va = addresses.reserve(12288, 4096).unwrap().range.address;
+                tables.map(&mut memory, &mut hw, source, va, &quiet).unwrap().finish(&mut tables, &mut hw).ok().unwrap()
+            });
             assert!(target_spans(MemoryRegion::mapped(&source_map, 4096, 8192), &[&alias], 4096)
                 .all(|(source, mut target)| {
                     let movement = unsafe { memory.copy_range(&source, &mut target) };

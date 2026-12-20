@@ -5,7 +5,6 @@ The archive stage is explicit: it never publishes a boot-qualified receipt.
 No model tensors, dimensions or Programs are compiled into this runtime.
 """
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,11 +16,16 @@ import time
 import tomllib
 from tools.paths import build_locks, paths
 from eval.result import source_identity
+from eval.live import artifact_write, dirty_paths, writer
 from eval.build import metadata, reusable, state
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-unknown-none"
 HOST = "x86_64-unknown-linux-gnu"
+
+
+def role_flags(debug_info):
+    return "-Crelocation-model=static -Ccode-model=kernel -Cno-redzone=yes -Cforce-unwind-tables=no -Cpanic=abort -Cjump-tables=no" + (" -Cdebuginfo=2" if debug_info else "")
 
 
 def commands(build, cargo_features=()):
@@ -143,6 +147,8 @@ def main():
     p.add_argument("--out",type=Path,default=paths["build"])
     p.add_argument("--inputs",type=Path,default=ROOT/"kernels/capture/image/inputs.json")
     p.add_argument("--runtime-only",action="store_true",help="Compile the Rust archive, without a boot receipt")
+    p.add_argument("--warm", action="store_true",
+                   help="Link vmlinux only for a compatible, already running guest")
     p.add_argument("--dry-run",action="store_true")
     p.add_argument("--debug-info",action="store_true",help="Keep DWARF in the same canonical runtime/kernel for debugger observations")
     p.add_argument("--disable-demand-paging",action="store_true",help="Use eager KV backing and owner growth instead of first-touch tail placement")
@@ -167,7 +173,28 @@ def main():
     # nothing below runs - no lease an EX holder would wait on, no compile, no
     # link. `--dry-run` still prints the command, because it asks what would
     # run rather than whether it would.
-    if not a.dry_run:
+    if a.warm:
+        if a.runtime_only:
+            p.error("--warm needs the kernel link, incompatible with --runtime-only")
+        if a.dry_run:
+            from eval.live import plan_build
+            boot = build / "build-done.json"
+            try:
+                cold = json.loads(boot.read_text())
+                if not reusable(cold, cold.get("reuse_state")):
+                    raise ValueError("stale cold build outputs")
+                current = state(ROOT, a.inputs, linux_source=paths["sources"]/"linux")
+                flags = dict(cargo_features=cargo_features, rustflags=role_flags(a.debug_info),
+                             compiler=subprocess.check_output(["rustc","-Vv"],text=True),
+                             dirty_paths=dirty_paths(current["source"]["commit"]))
+                plan = plan_build(cold, current, flags)
+            except (FileNotFoundError, ValueError) as error:
+                plan = dict(application="restart-required", reason=str(error))
+            print(json.dumps(dict(scope="warm", output=str(build/"warm.elf"),
+                command=commands(build, cargo_features), kernel_target="vmlinux",
+                required_receipt=str(boot), writes_disks=False, **plan), indent=2))
+            return
+    if not a.dry_run and not a.warm:
         receipt=build/"build-done.json"
         if receipt.exists():
             current=state(ROOT,a.inputs,linux_source=paths["sources"]/"linux")
@@ -178,8 +205,8 @@ def main():
                 raise SystemExit(0)
     build.mkdir(parents=True,exist_ok=True)
     with build_locks(build):
-        spec=json.loads(a.inputs.read_text())
         if a.dry_run:
+            spec=json.loads(a.inputs.read_text())
             rows,tokenizer,text=native_images(spec)
             graphs=graph_images(spec,rows,refresh=False)
             print(json.dumps(dict(scope="runtime-archive" if a.runtime_only else "system",
@@ -189,16 +216,16 @@ def main():
                 models=[r["disk"] for r in rows],graphs=graphs),indent=2))
             return
     print(f"{time.time():.6f} build phase: waiting for writer lease", flush=True)
-    with (build/".writer.lock").open("a") as writer:
-        fcntl.flock(writer,fcntl.LOCK_EX)
+    with writer(build, a.warm):
+        spec=json.loads(a.inputs.read_text())
         from tools.arch.publish import records, publish as publish_image
         record_env=dict(os.environ,CARGO_TARGET_DIR=str(build/'cargo'),CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=shlex.join(
-            ['flock','--shared',str(build)+'.lock','flock','--shared',str(build/'.build.lock')]))
+            ['flock','--shared',str(build/'.build.lock')]))
         print(f"{time.time():.6f} build phase: native Image records", flush=True)
-        produced=list(records(((model["directory"],model["directory"])
+        produced=[] if a.warm else list(records(((model["directory"],model["directory"])
             for model in spec.get("native_models") or [spec["native_model"]]), env=record_env))
         linux=paths["sources"]/"linux"
-        receipt=build/"runtime-build.json"
+        receipt=build/("warm-runtime.json" if a.warm else "runtime-build.json")
         identity=source_identity(ROOT)
         # The kernel's `make LLVM=1` resolves `clang`, `ld.lld` and the
         # `llvm-*` tools by bare name; the toolchain ships them unversioned
@@ -213,17 +240,22 @@ def main():
             PATH=":".join([str(llvm),os.environ.get("PATH","")]),
             HOSTCFLAGS="-I"+str(host/"include"),
             HOSTLDFLAGS="-L"+str(host/"lib/x86_64-linux-gnu"),
-            RUSTFLAGS="-Crelocation-model=static -Ccode-model=kernel -Cno-redzone=yes -Cforce-unwind-tables=no -Cpanic=abort -Cjump-tables=no")
-        if a.debug_info:
-            env['RUSTFLAGS'] += ' -Cdebuginfo=2'
+            RUSTFLAGS=role_flags(a.debug_info))
         record=dict(pass_=False,scope="runtime-archive",source_identity=identity,inputs=str(a.inputs.resolve()),
             debug_info=a.debug_info,cargo_features=cargo_features,rustflags=env['RUSTFLAGS'],
             source_status=subprocess.check_output(["git","status","--porcelain"],cwd=ROOT,text=True),
             # Retain tracked/untracked inputs against the recorded commit.
-            source_diff_base=identity["commit"],
+            source_diff_base=identity["commit"],dirty_paths=dirty_paths(identity["commit"]),
             source_diff=subprocess.check_output(["git","diff","--no-ext-diff","--binary",identity["commit"],"--"],cwd=ROOT,text=True),
             source_untracked_diff=untracked_diff(ROOT),
             compiler=subprocess.check_output(["rustc","-Vv"],text=True),command=commands(build,cargo_features))
+        if a.warm:
+            from eval.live import check_build, check_entry
+            cold = json.loads((build/"build-done.json").read_text())
+            baseline = state(ROOT, a.inputs, linux_source=linux)
+            reuse_weights = check_build(cold, baseline, record)
+            if not reusable(cold, cold["reuse_state"]):
+                raise ValueError("Cold boot required: stale boot output")
         publish(receipt,record)
         # These are retired Cargo outputs, never jobs, recordings or results.
         shutil.rmtree(build/"role-runtime/target",ignore_errors=True)
@@ -249,20 +281,22 @@ def main():
         subprocess.run(text_command,cwd=ROOT,env=dict(env,RUSTFLAGS=text_flags),check=True)
         text_archive=build/"cargo"/HOST/"release"/"libmodelos_production_text.a"
         print(f"{time.time():.6f} build phase: waiting for artifact leases", flush=True)
-        with build_locks(build,exclusive=True):
+        with artifact_write(build):
             print(f"{time.time():.6f} build phase: native Image publication", flush=True)
             for source,output,values in produced:publish_image(source,output,values)
             rows,tokenizer,text=native_images(spec)
             print(f"{time.time():.6f} build phase: graph Image directory", flush=True)
-            graphs=graph_images(spec,rows,refresh=True)
+            graphs=graph_images(spec,rows,refresh=not a.warm)
             # The canonical Kbuild is permanent for this source tree. Never put
             # the retired C envelope back after a build or an archive-only check.
             makefile=linux/"init/modelos_role/Makefile"
             kbuild=(ROOT/"os/boot/Kbuild").read_bytes()
             if makefile.read_bytes()!=kbuild:
+                if a.warm:
+                    raise ValueError("Cold boot required: changed role Kbuild")
                 makefile.write_bytes(kbuild)
             old_receipt=build/"build-done.json"
-            if old_receipt.exists():
+            if old_receipt.exists() and not a.warm:
                 prior=json.loads(old_receipt.read_text())
                 history=paths["state"]/"evidence/build-receipts"
                 history.mkdir(parents=True,exist_ok=True)
@@ -312,20 +346,42 @@ def main():
             if a.runtime_only:
                 print(json.dumps(record,indent=2));return
 
-            # Install the shared loadgen implementation instead of a cached ELF.
-            client=build/"client"
-            client.mkdir(parents=True,exist_ok=True)
-            loadgen=client/"loadgen"
-            shutil.copyfile(ROOT/"eval/loadgen/client.py",loadgen)
-            loadgen.chmod(0o755)
-            # A path, not a nested record: `eval/job.py:1139` copies whatever
-            # this names, and it falls back to the same path when absent.
-            record["loadgen"]=str(loadgen)
-            publish(receipt,record)
+            if not a.warm:
+                # Install the shared loadgen implementation instead of a cached ELF.
+                client=build/"client"
+                client.mkdir(parents=True,exist_ok=True)
+                loadgen=client/"loadgen"
+                shutil.copyfile(ROOT/"eval/loadgen/client.py",loadgen)
+                loadgen.chmod(0o755)
+                # A path, not a nested record: `eval/job.py:1139` copies whatever
+                # this names, and it falls back to the same path when absent.
+                record["loadgen"]=str(loadgen)
+                publish(receipt,record)
             shutil.copyfile(ROOT/"kernel/modelos.config",build/".config")
             print(f"{time.time():.6f} build phase: kernel link", flush=True)
             subprocess.run(["make","-C",str(linux),"O="+str(build),"LLVM=1","olddefconfig"],env=env,check=True)
-            subprocess.run(["make","-C",str(linux),"O="+str(build),"LLVM=1","-j4","bzImage"],env=env,check=True)
+            target = "vmlinux" if a.warm else "bzImage"
+            if a.warm:
+                # A cold job may inspect vmlinux beside build-done.json. Keep
+                # the sole relinked ELF under its warm name, even on failure.
+                (build/"vmlinux").unlink(missing_ok=True)
+            try:
+                subprocess.run(["make","-C",str(linux),"O="+str(build),"LLVM=1","-j4",target],env=env,check=True)
+            finally:
+                if a.warm and (build/"vmlinux").exists():
+                    (build/"vmlinux").replace(build/"warm.elf")
+            if a.warm:
+                elf = build/"warm.elf"
+                check_entry(elf)
+                if (state(ROOT, a.inputs, linux_source=linux) != baseline
+                        or dirty_paths(identity["commit"]) != record["dirty_paths"]):
+                    raise RuntimeError("Inputs changed during warm build")
+                warm = dict(scope="warm", candidate=identity["commit"], cold=cold["repo"],
+                            elf=metadata(elf), writes_disks=False, reuse_weights=reuse_weights,
+                            dirty_paths=record["dirty_paths"])
+                publish(build/"warm-build.json", warm)
+                print(json.dumps(warm, indent=2))
+                return
             print(f"{time.time():.6f} build phase: boot Image", flush=True)
             product=image(build,spec,rows,tokenizer,graphs)
             after=state(ROOT,a.inputs,linux_source=paths["sources"]/"linux")

@@ -4,6 +4,8 @@
 #[path = "boot_tests.rs"]
 mod boot_tests;
 pub mod entry;
+/// Retained boot state for whole-image replacement.
+pub mod handoff;
 /// Calibrated TSC, zero page and firmware RAM ranges.
 pub mod envelope;
 
@@ -16,6 +18,8 @@ pub mod objects;
 pub mod host_stubs;
 /// GDT, IDT, local APIC and the AP startup sequence.
 pub mod processor;
+/// Trusted warm ELF staging and the final owner-core transition.
+pub mod replace;
 /// The C library surface a `std` staticlib names, at plain `extern "C"` names.
 /// Host tests link their real C library, so these are the kernel's alone.
 #[cfg(all(feature = "kernel", target_os = "none"))]
@@ -34,3 +38,4 @@ pub mod clock;
 
 /// Original firmware System Image resources and existing disk Step handoff.
 pub mod system;
+pub mod update;

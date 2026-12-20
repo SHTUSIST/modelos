@@ -66,12 +66,17 @@ fn input_resize(input: &mut Vec<u8>, bytes: usize) -> bool {
 /// Read into each connection's own buffer and parse a complete head.
 /// Returns the number of connections that changed phase.
 pub fn read(connections: &mut [Connection], now: u64) -> Result<usize> {
+    read_buffered(connections, now, false)
+}
+
+pub(crate) fn read_buffered(connections: &mut [Connection], now: u64, draining: bool) -> Result<usize> {
     use crate::server::stage::INPUT_BYTES;
     let mut moved = 0;
     for (index, connection) in connections.iter_mut().enumerate() {
         if !connection.used || !matches!(connection.phase, Phase::Head | Phase::Body) {
             continue;
         }
+        if draining && connection.phase == Phase::Head && connection.have == 0 { continue; }
         let own = &mut connection.input;
         let want = if connection.phase == Phase::Body {
             (connection.length + connection.body).max(connection.have)
@@ -1070,12 +1075,13 @@ pub(crate) fn reply_with_handoff(
                     let mut status = http::OK;
                     if submit {
                         match handoff.as_deref_mut() {
-                            Some(h) if !h.blocks() => *h = Handoff::Requested,
+                            Some(h) if !h.admission_closed() => *h = Handoff::Requested,
                             _ => status = http::UNAVAILABLE,
                         }
                     }
                     let state = match handoff.as_deref().copied().unwrap_or(Handoff::Unavailable) {
                         Handoff::Idle => "idle", Handoff::Requested => "queued", Handoff::Running => "running",
+                        Handoff::Draining | Handoff::Drained => "draining", Handoff::Sealing => "sealing",
                         Handoff::Complete => "complete", Handoff::Busy => "busy",
                         Handoff::Unavailable => "unavailable", Handoff::Failed => "failed",
                     };

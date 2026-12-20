@@ -52,6 +52,31 @@ const FRAME_RIP: usize = 2;
 use crate::log::puts;
 use crate::platform::{envelope, processor};
 
+/// Admit usable RAM, pinning any live handoff and its arenas before the
+/// first heap allocation or CPU start. A rejected warm boot must halt.
+///
+/// # Safety
+/// Once on the BSP with a fresh table. The direct map covers the loader's
+/// zero page and all usable RAM. The entire running image (including its
+/// stack and tables) lies in the excluded physical interval.
+pub unsafe fn admit_memory(physical_boot_params: u64, kernel_begin: u64, kernel_end: u64) -> crate::Result<()> {
+    if kernel_begin >= kernel_end { return Err(crate::Error::Invalid); }
+    let page = zero_page::DIRECT.checked_add(physical_boot_params).ok_or(crate::Error::Invalid)?;
+    envelope::role_boot_params_store(page as *const u8);
+    for range in envelope::ram_ranges() {
+        // The trampoline, real-mode structures and firmware occupy low RAM.
+        let begin = range.address.max(0x10_0000);
+        let end = range.end()?;
+        for (start, stop) in [(begin, end.min(kernel_begin)), (begin.max(kernel_end), end)] {
+            if start < stop {
+                let piece = Range { address: start, bytes: stop - start };
+                super::objects::with_memory(|m| m.add_range(crate::memory::Tier::Ram, piece))?;
+            }
+        }
+    }
+    super::handoff::admit(physical_boot_params)
+}
+
 /// The owner loop's entry. `physical_boot_params` arrives in `%rdi` from
 /// `head.S`; the direct map makes it readable at `DIRECT + physical`.
 ///
@@ -62,11 +87,15 @@ pub unsafe fn start_kernel(
     models: &'static dyn crate::model::activation::Factory,
 ) -> ! {
     core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
-    let zero_page = (zero_page::DIRECT + physical_boot_params) as *const u8;
-    envelope::role_boot_params_store(zero_page);
     // Core 0 first: it installs the GDT, IDT and its own stack, so every
     // later call is safe to make.
     processor::role_core_init(0);
+    extern "C" {
+        static _text: u8;
+        static _end: u8;
+    }
+    admit_memory(physical_boot_params, envelope::physical(&_text), envelope::physical(&_end))
+        .expect("invalid boot memory or warm handoff");
     crate::log::note(b"ROLE_BOOT rust entry; boot envelope; no rest_init", &[]);
 
     let ram: u64 = envelope::ram_ranges().iter().map(|range| range.bytes).sum();
@@ -74,40 +103,6 @@ pub unsafe fn start_kernel(
 
     processor::role_start_aps();
     crate::log::note(b"ROLE_READY cores started", &[]);
-    // Admit usable E820 RAM outside the live kernel image.
-    extern "C" {
-        static _text: u8;
-        static _end: u8;
-    }
-    let kernel_begin = envelope::physical(&_text as *const u8);
-    let kernel_end = envelope::physical(&_end as *const u8);
-    for range in envelope::ram_ranges().iter() {
-        // Start at 1 MiB: below it are real-mode structures and the AP
-        // trampoline the SIPI sequence copies to 0x8000.
-        let begin = range.address.max(0x10_0000);
-        let end = range.address + range.bytes;
-        if begin >= end {
-            continue;
-        }
-        // The two pieces either side of the kernel image, when it overlaps.
-        if begin < kernel_begin && end > begin {
-            let piece = crate::resources::Range {
-                address: begin,
-                bytes: kernel_begin.min(end) - begin,
-            };
-            let _ = crate::platform::objects::with_memory(|memory| memory.add_range(crate::memory::Tier::Ram, piece));
-        }
-        if end > kernel_end {
-            let at = begin.max(kernel_end);
-            if at < end {
-                let _ = crate::platform::objects::with_memory(|memory| memory.add_range(crate::memory::Tier::Ram, crate::resources::Range {
-                    address: at,
-                    bytes: end - at,
-                }));
-            }
-        }
-    }
-
     // The catalogue/Scope must not move after `parts` borrows it, so the
     // System lives in this frame and `Owner` only ever names it. The
     // driver never writes it again after the handoff.
@@ -120,6 +115,7 @@ pub unsafe fn start_kernel(
     crate::server::text_binding::reserve_heap(0).expect("role allocator RAM");
     // The original ObjectMemory-backed allocator owns serving storage;
     // the same stage grows it as registered Image envelopes become known.
+    let mut replacement = crate::engine::boot::Replacement::discover();
     let mut activation = Owner::new(system.as_mut().get_unchecked_mut().as_mut_ptr(), models);
     // Move the owner into its one stable heap allocation before its first
     // poll can create internal borrows. This is a serving-loop callback;
@@ -129,6 +125,11 @@ pub unsafe fn start_kernel(
             if handoff.blocks() {
                 activation.poll_handoff(handoff);
                 return false;
+            }
+            if !budgets_only {
+                if let Some(update) = replacement.as_mut() {
+                    update.poll(&mut activation, _now, handoff);
+                }
             }
             activation.images.schedule_table = *schedule;
             // Consume the preceding policy publication before polling

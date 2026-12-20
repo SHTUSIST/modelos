@@ -129,6 +129,12 @@ impl<'a, H: Hardware> Booted<'a, H> {
         if record.cursors.iter().any(|&c| c != Cursor::FRESH && c.release_pa == 0) {
             return Err(Error::Invalid);
         }
+        Self::resume_checked(program, hardware, tx, rx, copy, record)
+    }
+    unsafe fn resume_checked(
+        program: Program<'a>, hardware: H, tx: &'a mut [u8], rx: &'a mut [u8],
+        copy: &'a mut [u8], record: &GpuResume,
+    ) -> Result<Self> {
         if tx.len() < 2 * crate::gpu::gsp::PAGE
             || rx.len() < crate::gpu::rm::CONTROL_HEAD + crate::gpu::rm::CACHE_FLUSH_BYTES
             || copy.len() < crate::gpu::rm::CONTROL_HEAD + crate::gpu::rm::CACHE_FLUSH_BYTES
@@ -232,6 +238,20 @@ impl GpuResume {
 }
 
 impl<'a> Booted<'a, crate::gpu::bootstrap::ports::Mapped<'a>> {
+    /// A trusted whole-image transfer has collected every view's SYS
+    /// release before retiring its backing. The old addresses may already
+    /// belong to unrelated objects. Use that proof plus a live USERD check.
+    pub(in crate::gpu) unsafe fn resume_drained(
+        program: Program<'a>, mut hardware: crate::gpu::bootstrap::ports::Mapped<'a>,
+        tx: &'a mut [u8], rx: &'a mut [u8], copy: &'a mut [u8], record: &GpuResume,
+    ) -> Result<Self> {
+        record.validate(&program)?;
+        for (context, cursor) in program.contexts().iter().zip(record.cursors) {
+            context.check_drained(hardware.ram, cursor)?;
+        }
+        hardware.verify_resume(record.ring, record.tx, record.rx)?;
+        Self::resume_checked(program, hardware, tx, rx, copy, record)
+    }
     pub(crate) fn checkpoint(&self, cursors: &[Cursor]) -> Result<GpuResume> {
         self.snapshot(self.hardware.positions(self.ring)?, cursors)
     }
