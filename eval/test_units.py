@@ -85,3 +85,10 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(disk.description(old)["actions"], ())
         self.assertEqual(disk.description(dict(old, revision=0))["actions"], ("patch",))
         self.assertEqual(disk.description(dict(parameters={}, revision=0))["actions"], ())
+
+    def test_inverse_seeds_the_old_grant_without_pinning_it(self):
+        for tier in ('ram', 'vram'):
+            auto, share = tier + '_auto', tier + '_share'
+            record = dict(before={auto:1}, after={auto:0, share:256}, revision=4, grants={share:128})
+            current = dict(revision=5, parameters={share:dict(value=256), auto:dict(value=0)})
+            self.assertEqual(_intent(record, current, True), f'_revision=5&{auto}=1&{share}=128'.encode())

@@ -79,7 +79,7 @@ def _intent(record, snapshot, rollback):
         return None
     elif rollback and revision > original and current == after:
         # Later Units may already have applied and unwound on this same guest.
-        patch = before
+        patch = {**before, **record.get("grants", {})}
     else:
         raise RuntimeError("tuning conflict")
     return urlencode({"_revision": revision, **patch}).encode()
@@ -170,7 +170,11 @@ class Runtime:
             if revision >= 2**64 - 2:
                 raise RuntimeError("no remaining revision for undo")
             before, after = _patch(snapshot["parameters"], payload)
-            return dict(record, before=before, after=after, revision=revision)
+            # The automatic grant is not operator intent, but leaving the trial
+            # byte count live until the next publication can distort admission.
+            grants = {tier + "_share": snapshot["parameters"][tier + "_share"]["value"]
+                      for tier in ("ram", "vram") if before.get(tier + "_auto") == 1}
+            return dict(record, before=before, after=after, revision=revision, grants=grants)
         path = Path(payload["path"])
         if set(payload) != {"path"} or not path.is_file() or not 0 < path.stat().st_size <= 4 << 20:
             raise ValueError("expected one trusted policy object")
