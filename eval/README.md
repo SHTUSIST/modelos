@@ -123,3 +123,83 @@ The existing native-placement check lets an owner-initiated capacity rebuild
 reach Ready before asking that same Instance to park. Both request cohorts and
 all raw files remain in the same guest; first-cohort files move into
 `before-park`. Reference differences and fenced width remain observations.
+
+## Reversible Unit trials
+
+The guest binds its Rust modules and publishes their dependencies and hot
+actions from the same declarations in [os/lib.rs](../os/lib.rs).
+`GET /modelos/control/stats` returns these as `units`. An action names a
+control adapter and an operation. A compiled dependency can be cyclic.
+Linked modules stay together in the image. A patch changes registered inputs.
+Only loaded scheduler and Instance policy implementations support replacement.
+PCI, the boot platform and other Units with no hot action require a rebuild.
+
+Use one trusted management writer for a guest. The controller in
+`eval.evolve` needs the guarded tuning and object routes from #269 for writes.
+It checks both the compiled actions and current runtime capabilities.
+An older guest can expose its settings without allowing a trial.
+
+Run this from the repository root, with an active Instance receiving traffic.
+Use an existing private directory on persistent storage, one journal for the
+writer and a new session identifier for each boot. Keep those arguments
+unchanged across controller restarts. Never reuse a journal on another boot.
+
+```bash
+guest=(--url http://127.0.0.1:8000 --instance 7)
+state=(--journal "$HOME/modelos-trial.json" --session "$BOOT_ID")
+python3 -m eval.evolve list "${guest[@]}"
+python3 -m eval.evolve run "${guest[@]}" "${state[@]}" --seconds 30 --cycles 4
+python3 -m eval.evolve rollback "${guest[@]}" "${state[@]}"
+python3 -m eval.evolve recover "${guest[@]}" "${state[@]}"
+```
+
+The default search uses the prompt and completion counts to choose bounded
+network, disk and scheduling steps. Use `--cycles 0` to repeat until stopped.
+Each line of stdout is a JSON trial result. An idle or invalid window cannot
+approve an update. Start with an isolated workload. The measurements cover
+the whole guest, including other Instances. A gain in throughput under live
+traffic does not prove a causal effect or identical answers.
+
+By default each trial needs at least 5% more completion tokens per second,
+no higher mean time to first token, no drop in first-response rate, no
+rejections and comparable prompt and output sizes. See [measure.py](measure.py)
+for sample thresholds. Both windows must observe the same model registry.
+Run an independent output check before deploying changes that affect semantics.
+
+For specific alternatives, supply `--plan trials.json`. Each outer entry is
+one transaction. The first example submits one joint patch. The second
+tries a pair of trusted objects. The controller never generates executable
+code from traffic. Supply locally built compatible objects only.
+
+```json
+[
+  [["tuning", "patch", {"disk.read_lanes": 2, "net.ingress": 8, "owner.pacing_divisor": 4}]],
+  [["scheduler", "replace", {"path": "scheduler.so"}],
+   ["policy", "replace", {"path": "policy.so"}]]
+]
+```
+
+The [transaction coordinator](transactions.py) validates the dependency
+order, locks the journal and records each inverse before calling its Unit.
+Only a positive evaluation retains the trial. A rejected candidate or an
+exception triggers undo in reverse order. Restarting with `recover` retries
+unfinished undo operations. A failed inverse remains pending and blocks
+further trials. Each `rollback` consumes the most recent retained transaction.
+A replacement occupies one kernel backup slot for that role until rollback.
+The controller refuses to overwrite it. Keep the guest alive and do not
+park, rebind or otherwise change it from a second control path during trials.
+
+Recovery restores managed settings and executable mappings. It cannot
+withdraw delivered tokens, reverse completed DMA or restore evicted cache
+contents. Training, lifecycle destruction and whole-image jumps are excluded
+from automatic trials. A journal lock only coordinates processes using that
+file. The session label is supplied by the operator. It is not a remote
+attestation of the guest boot.
+
+A trusted `--plugin package.module` can add Units through
+`units(url, instance)`. Return a mapping of unique names to objects declaring
+`requires` and `actions`. Dependencies here order changes and must be acyclic.
+`prepare(action, payload)` is read-only and returns a nonempty JSON inverse.
+`apply(action, payload, inverse)` must verify publication. The idempotent
+`undo(action, inverse)` must handle an unstarted, interrupted or completed
+apply and reject unrelated state. No plugin may replace a built-in name.

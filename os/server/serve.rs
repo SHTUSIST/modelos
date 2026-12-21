@@ -930,7 +930,27 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
                 write!(json, "{{\"id\":{},\"instance\":{},\"state\":\"{state}\",\"image\":{},\"live\":{}}}",
                     serde_json::to_string(&id).map_err(|_| fmt::Error)?, info.id, info.image, info.live)?;
             }
-            json.write_str("]}")
+            json.write_str(r#"],"units":{"#)?;
+            for (i, unit) in crate::unit::ALL.iter().enumerate() {
+                if i != 0 { json.write_char(',')?; }
+                // Module and adapter names are identifiers from the binding macro.
+                write!(json, r#""{}":{{"dependencies":["#, unit.name)?;
+                for (j, dependency) in unit.dependencies.iter().enumerate() {
+                    if j != 0 { json.write_char(',')?; }
+                    write!(json, r#""{}""#, dependency)?;
+                }
+                json.write_str(r#"],"actions":["#)?;
+                for (j, action) in unit.actions.iter().enumerate() {
+                    if j != 0 { json.write_char(',')?; }
+                    let (target, op) = match action {
+                        crate::unit::Action::Patch(target) => (target, "patch"),
+                        crate::unit::Action::Replace(target) => (target, "replace"),
+                    };
+                    write!(json, r#"["{}","{}"]"#, target, op)?;
+                }
+                json.write_str("]}")?;
+            }
+            json.write_str("}}")
         }
         Route::Health | Route::Ready => json.write_str("{}"),
         Route::Metrics => {

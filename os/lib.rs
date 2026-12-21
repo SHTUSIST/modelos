@@ -9,12 +9,27 @@ extern crate std;
 // Share the actual ObjectMemory/PageTables fixture with integration tests.
 #[cfg(test)]
 extern crate self as modelos_core;
-pub mod engine;
-pub mod image;
-/// The shared owner-core diagnostic output and deferred log interface.
-pub mod log;
-pub mod memory;
-pub mod resources;
+pub mod unit;
+
+// One binding per implementation. A host can read this list without loading
+// the kernel. The action target is the name of the runtime adapter.
+unit::units! {
+    pub mod disk: [engine, gpu, image, log, memory, model, pci, platform, resources, tuning] => [patch(disk)];
+    pub mod engine: [disk, gpu, image, log, memory, model, net, platform, resources, server, tuning] => [patch(admission), patch(wake), patch(instance), patch(policy), replace(policy), patch(scheduler), replace(scheduler)];
+    pub mod gpu: [disk, engine, image, log, memory, model, pci, platform, resources, tuning] => [patch(gpu), patch(kv)];
+    pub mod image: [disk, engine, gpu, log, memory, model, platform, resources, tuning] => [patch(reclaim), patch(memory)];
+    pub mod log: [gpu, memory, platform] => [];
+    pub mod memory: [disk, engine, gpu, image, log, model, platform, resources, tuning] => [patch(memory), patch(kv)];
+    pub mod model: [disk, engine, gpu, image, log, memory, platform, resources] => [];
+    pub mod net: [nic, resources, tuning] => [patch(net)];
+    pub mod nic: [log, memory, pci, platform, resources] => [];
+    pub mod pci: [memory, platform, resources] => [];
+    pub mod platform: [disk, engine, gpu, image, log, memory, model, pci, resources, server] => [];
+    pub mod resources: [gpu, image, memory] => [];
+    pub mod server: [engine, log, memory, net, platform, resources, tuning] => [patch(admission)];
+    mod tuning: [disk, engine, gpu, memory, platform, resources, server] => [patch(tuning)];
+}
+
 /// The names a module writes as `crate::…` rather than by its own path: the
 /// Instance and Step contract, its failure class, and the placement policy.
 pub use engine::objects::{
@@ -32,19 +47,6 @@ pub use resources::{execution::{Error, Result}, Work};
 /// model's activation signature carries: the parsed directory it binds
 /// against, its kernel bindings, and the reader of its own weights.
 pub use step::Step;
-pub mod disk;
-pub mod gpu;
-/// Architecture interfaces consumed by the OS and implemented by models.
-pub mod model;
-/// The serving pass's sockets, over the NIC.
-pub mod net;
-/// The NIC maps device BARs and polls real rings, so it is the kernel
-/// build's. A lib test defines the `mos_nic_*` device calls itself.
-pub mod nic;
-pub mod pci;
-pub mod platform;
-pub mod server;
-mod tuning;
 /// A panic in the runtime prints and halts on the booting core. The kernel
 /// envelope supplies the serial writer as a Rust function; this handler
 /// stops with interrupts off. Nothing unwinds, because there is no
@@ -68,4 +70,3 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     }
     platform::processor::halt()
 }
-
