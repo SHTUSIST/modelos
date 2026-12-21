@@ -13,8 +13,8 @@ from eval.transactions import Transactions
 from eval.units import Runtime, units, _request
 
 
-def registry(url, instance, plugins):
-    result = units(url, instance)
+def registry(url, instance, plugins, manifest=None):
+    result = units(url, instance, manifest)
     for name in plugins:
         additions = importlib.import_module(name).units(url, instance)
         if result.keys() & additions.keys():
@@ -61,7 +61,7 @@ def unique(pairs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('list', 'run', 'recover', 'rollback'))
+    parser.add_argument('command', choices=('list', 'run', 'recover', 'rollback', 'rollback-all'))
     parser.add_argument('--url', required=True)
     parser.add_argument('--instance', type=int, required=True)
     parser.add_argument('--plugin', action='append', default=[], help='trusted Python module exporting units(url, instance)')
@@ -77,10 +77,11 @@ def main():
             or not args.seconds or (args.cycles is not None and args.cycles < 0)):
         parser.error('invalid observation settings')
     url = args.url.rstrip('/')
-    adapters = registry(url, args.instance, args.plugin)
+    stats = _request(url + '/modelos/control/stats')
+    compiled = stats.get('units', {})
+    adapters = registry(url, args.instance, args.plugin, stats.get('adapters'))
     if args.command == 'list':
         snapshot = adapters['tuning'].snapshot()
-        compiled = _request(url + '/modelos/control/stats').get('units', {})
         bind(adapters, compiled)
         available = {}
         for name, unit in adapters.items():
@@ -101,11 +102,13 @@ def main():
     with Transactions(args.journal, target, adapters) as tx:
         if args.command == 'rollback':
             tx.rollback()
+        elif args.command == 'rollback-all':
+            tx.rollback_all()
         if args.command != 'run':
             print(json.dumps(dict(command=args.command, retained=bool(tx.data['retained']))))
             return
 
-        bind(adapters, _request(url + '/modelos/control/stats').get('units', {}))
+        bind(adapters, compiled)
         if not plans and 'patch' not in adapters['tuning'].description()['actions']:
             parser.error('running image does not support guarded tuning')
 

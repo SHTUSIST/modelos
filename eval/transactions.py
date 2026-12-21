@@ -2,6 +2,7 @@
 """Single-writer Unit transactions. Each inverse must tolerate an unstarted apply
 and a repeated undo, including process death between undo and journal sync.
 """
+from copy import deepcopy
 import fcntl
 import json
 import os
@@ -20,7 +21,7 @@ def order(units):
             raise ValueError(f'missing or cyclic Unit dependency: {name}')
         visiting.add(name)
         unit = units[name]
-        if not all(callable(getattr(unit, k, None)) for k in ('prepare', 'apply', 'undo')):
+        if not all(callable(getattr(unit, k, None)) for k in ('prepare', 'apply', 'undo', 'restored')):
             raise ValueError(f'incomplete Unit: {name}')
         for dependency in unit.requires:
             visit(dependency)
@@ -74,7 +75,7 @@ class Transactions:
                 f.flush()
                 os.fsync(f.fileno())
                 os.replace(f.name, self.path)
-                self.data = data
+                self.data = json.loads(encoded)
                 directory = os.open(self.path.parent, os.O_DIRECTORY)
                 try:
                     os.fsync(directory)
@@ -86,7 +87,10 @@ class Transactions:
     def _recover(self):
         while pending := self.data['pending']:
             name, action, undo = pending[-1]
-            self.units[name].undo(action, undo)
+            unit = self.units[name]
+            unit.undo(action, deepcopy(undo))
+            if unit.restored(action, deepcopy(undo)) is not True:
+                raise RuntimeError(f'undo readback failed for {name}.{action}')
             self._save(pending=pending[:-1])
 
     def _idle(self):
@@ -100,6 +104,14 @@ class Transactions:
         history = self.data['retained']
         self._save(pending=history[-1], retained=history[:-1])
         self._recover()
+
+    def rollback_all(self):
+        """Make the entire reverse sequence durable before its first effect."""
+        self._idle()
+        history = self.data['retained']
+        if history:
+            self._save(pending=[record for trial in history for record in trial], retained=[])
+            self._recover()
 
     def run(self, changes, evaluate):
         """Each accepted change has its own undo point, newest first."""
@@ -121,7 +133,8 @@ class Transactions:
                 if not isinstance(undo, dict) or not undo:
                     raise ValueError(f'no inverse for {name}')
                 self._save(pending=[*self.data['pending'], (name, action, undo)])
-                unit.apply(action, payload, undo)
+                # Plugins must never hold a reference into the durable undo stack.
+                unit.apply(action, payload, deepcopy(self.data['pending'][-1][2]))
             if evaluate() is True:
                 self._save(retained=[*self.data['retained'], self.data['pending']], pending=[])
                 return True

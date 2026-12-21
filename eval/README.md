@@ -129,7 +129,18 @@ all raw files remain in the same guest; first-cohort files move into
 The guest binds its Rust modules and publishes their dependencies and hot
 actions from the same declarations in [os/lib.rs](../os/lib.rs).
 `GET /modelos/control/stats` returns these as `units`. An action names a
-control adapter and an operation. A compiled dependency can be cyclic.
+control adapter and an operation. TCP and the disk weight reader have their
+own source bindings. To build a different implementation, change its
+`#[path]` in the declaration and supply the same Rust interface. The existing
+`net::stack` and `disk::weights` names re-export those bindings.
+
+The guest publishes [adapter definitions](../os/adapters.json) as `adapters`.
+Each value is a pair of arrays giving prerequisite adapters and accepted
+parameter names. A trailing dot matches a prefix. Only `tuning` can match
+every parameter. To add a patch adapter, declare it there and bind its
+`patch(name)` action to a module. The controller validates the graph and
+uses the running guest's declarations. Older images use the local table.
+A compiled dependency can be cyclic.
 Linked modules stay together in the image. A patch changes registered inputs.
 Only loaded scheduler and Instance policy implementations support replacement.
 PCI, the boot platform and other Units with no hot action require a rebuild.
@@ -185,6 +196,9 @@ Only a positive evaluation retains the trial. A rejected candidate or an
 exception triggers undo in reverse order. Restarting with `recover` retries
 unfinished undo operations. A failed inverse remains pending and blocks
 further trials. Each `rollback` consumes the most recent retained transaction.
+Use `python3 -m eval.evolve rollback-all "${guest[@]}" "${state[@]}"` to
+return to the state before the first retained trial. The controller persists
+the entire reverse sequence before it starts. A restart resumes that sequence.
 A replacement occupies one kernel backup slot for that role until rollback.
 The controller refuses to overwrite it. Keep the guest alive and do not
 park, rebind or otherwise change it from a second control path during trials.
@@ -202,4 +216,7 @@ A trusted `--plugin package.module` can add Units through
 `prepare(action, payload)` is read-only and returns a nonempty JSON inverse.
 `apply(action, payload, inverse)` must verify publication. The idempotent
 `undo(action, inverse)` must handle an unstarted, interrupted or completed
-apply and reject unrelated state. No plugin may replace a built-in name.
+apply and reject unrelated state. Implement `restored(action, inverse)` to
+read back the managed state. Only an explicit `True` releases the record.
+Callbacks receive separate copies of the JSON inverse. They cannot amend
+the saved record by modifying an argument. No plugin may replace a built-in name.

@@ -1,0 +1,14 @@
+{
+  "tuning": [[], [""]],
+  "disk": [["tuning"], ["disk."]],
+  "net": [["tuning"], ["net."]],
+  "memory": [["tuning"], ["budget.", "ram_share", "vram_share", "ram_auto", "vram_auto", "prefix_bytes"]],
+  "gpu": [["memory"], ["gpu."]],
+  "kv": [["gpu"], ["kv."]],
+  "reclaim": [["memory"], ["reclaim."]],
+  "admission": [["memory", "net"], ["admission.", "deadline_ms", "interval_ms"]],
+  "wake": [["admission", "disk"], ["wake."]],
+  "scheduler": [["gpu", "admission"], ["owner.", "schedule.", "class"]],
+  "policy": [["scheduler"], ["policy.", "policy"]],
+  "instance": [["policy", "kv"], ["prefill", "prefill_tokens", "prefill_batch", "decode_batch", "pcie_num", "ram_keep", "tail_skip"]]
+}

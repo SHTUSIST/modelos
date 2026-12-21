@@ -92,3 +92,14 @@ class UnitTests(unittest.TestCase):
             record = dict(before={auto:1}, after={auto:0, share:256}, revision=4, grants={share:128})
             current = dict(revision=5, parameters={share:dict(value=256), auto:dict(value=0)})
             self.assertEqual(_intent(record, current, True), f'_revision=5&{auto}=1&{share}=128'.encode())
+
+    def test_running_guest_supplies_new_adapter_and_dependencies(self):
+        manifest = {'tuning': [[], ['']], 'cache': [['tuning'], ['cache.']]}
+        adapters = units('http://localhost', 1, manifest)
+        self.assertEqual(set(adapters), set(manifest))
+        self.assertEqual(adapters['cache'].requires, ('tuning',))
+        self.assertTrue(adapters['cache']._accepts('cache.pages'))
+        self.assertFalse(adapters['cache']._accepts('disk.read_lanes'))
+        for bad in ([['absent'], ['cache.']], [[], ['']], [['cache'], ['cache.']]):
+            with self.assertRaises(ValueError):
+                units('http://localhost', 1, dict(manifest, cache=bad))

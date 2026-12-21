@@ -32,8 +32,8 @@ pub fn find(name: &str) -> Option<&'static Unit> {
 macro_rules! units {
     (@action patch($target:ident)) => { $crate::unit::Action::Patch(stringify!($target)) };
     (@action replace($target:ident)) => { $crate::unit::Action::Replace(stringify!($target)) };
-    ($($vis:vis mod $name:ident: [$($dep:ident),*] => [$($op:ident($target:ident)),*];)+) => {
-        $($vis mod $name;)+
+    ($($(#[path = $path:tt])? $vis:vis mod $name:ident: [$($dep:ident),*] => [$($op:ident($target:ident)),*];)+) => {
+        $($(#[path = $path])? $vis mod $name;)+
         pub static OS_UNITS: &[unit::Unit] = &[$(unit::Unit {
             name: stringify!($name),
             dependencies: &[$(stringify!($dep)),*],

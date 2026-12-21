@@ -237,6 +237,13 @@ class Runtime:
             return self._write(undo, True)
         self._wait(undo["prior"], True)
 
+    def restored(self, action, undo):
+        """Read back intent or the prior mapping before releasing an inverse."""
+        self._check(action, undo)
+        if action == "patch":
+            return _intent(undo, self.snapshot(), True) is None
+        return _transition(undo["prior"], self._status()) == "original"
+
     def _wait(self, prior, rollback):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -253,7 +260,7 @@ class Runtime:
         raise TimeoutError("policy did not reach its Step boundary")
 
 
-def units(url, instance):
+def units(url, instance, manifest=None):
     """Component dependencies order changes. Use tuning for a single joint write."""
     if type(instance) is not int or not 1 <= instance < 2**64:
         raise ValueError("expected a positive Instance ID")
@@ -262,19 +269,22 @@ def units(url, instance):
             or target.username is not None or target.query or target.fragment):
         raise ValueError("expected a ModelOS HTTP endpoint")
     root = url.rstrip("/") + "/modelos/control"
-    specs = {
-        "tuning": ((), ("",)),
-        "disk": (("tuning",), ("disk.",)),
-        "net": (("tuning",), ("net.",)),
-        "memory": (("tuning",), ("budget.", "ram_share", "vram_share", "ram_auto", "vram_auto", "prefix_bytes")),
-        "gpu": (("memory",), ("gpu.",)),
-        "kv": (("gpu",), ("kv.",)),
-        "reclaim": (("memory",), ("reclaim.",)),
-        "admission": (("memory", "net"), ("admission.", "deadline_ms", "interval_ms")),
-        "wake": (("admission", "disk"), ("wake.",)),
-        "scheduler": (("gpu", "admission"), ("owner.", "schedule.", "class")),
-        "policy": (("scheduler",), ("policy.", "policy")),
-        "instance": (("policy", "kv"), ("prefill", "prefill_tokens", "prefill_batch", "decode_batch",
-                                         "pcie_num", "ram_keep", "tail_skip")),
-    }
-    return {name: Runtime(root, instance, name, *spec) for name, spec in specs.items()}
+    from eval.transactions import order
+
+    if manifest is None:  # Older images did not publish their adapter table.
+        manifest = json.loads((Path(__file__).resolve().parents[1] / "os/adapters.json").read_text())
+    if not isinstance(manifest, dict) or "tuning" not in manifest:
+        raise ValueError("missing tuning adapter")
+    result = {}
+    for name, spec in manifest.items():
+        if (not isinstance(name, str) or not name.isidentifier()
+                or not isinstance(spec, list) or len(spec) != 2
+                or not all(isinstance(row, list) and all(isinstance(x, str) for x in row)
+                           and len(set(row)) == len(row) for row in spec)):
+            raise ValueError("invalid adapter declaration")
+        requires, prefixes = spec
+        if not prefixes or (prefixes != [""] if name == "tuning" else "" in prefixes):
+            raise ValueError(f"invalid scope for {name}")
+        result[name] = Runtime(root, instance, name, tuple(requires), tuple(prefixes))
+    order(result)
+    return result

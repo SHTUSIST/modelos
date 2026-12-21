@@ -930,7 +930,9 @@ fn write_control(json: &mut Buffer<'_>, connection: &Connection, active: usize) 
                 write!(json, "{{\"id\":{},\"instance\":{},\"state\":\"{state}\",\"image\":{},\"live\":{}}}",
                     serde_json::to_string(&id).map_err(|_| fmt::Error)?, info.id, info.image, info.live)?;
             }
-            json.write_str(r#"],"units":{"#)?;
+            json.write_str(r#"],"adapters":"#)?;
+            json.write_str(include_str!("../adapters.json").trim())?;
+            json.write_str(r#","units":{"#)?;
             for (i, unit) in crate::unit::ALL.iter().enumerate() {
                 if i != 0 { json.write_char(',')?; }
                 // Module and adapter names are identifiers from the binding macro.

@@ -14,14 +14,16 @@ pub mod unit;
 // One binding per implementation. A host can read this list without loading
 // the kernel. The action target is the name of the runtime adapter.
 unit::units! {
-    pub mod disk: [engine, gpu, image, log, memory, model, pci, platform, resources, tuning] => [patch(disk)];
+    #[path = "disk/weights.rs"] pub mod weight_reader: [disk, engine, image, memory, model, platform, resources, tuning] => [patch(disk)];
+    pub mod disk: [weight_reader, engine, gpu, image, log, memory, model, pci, platform, resources, tuning] => [patch(disk)];
     pub mod engine: [disk, gpu, image, log, memory, model, net, platform, resources, server, tuning] => [patch(admission), patch(wake), patch(instance), patch(policy), replace(policy), patch(scheduler), replace(scheduler)];
     pub mod gpu: [disk, engine, image, log, memory, model, pci, platform, resources, tuning] => [patch(gpu), patch(kv)];
     pub mod image: [disk, engine, gpu, log, memory, model, platform, resources, tuning] => [patch(reclaim), patch(memory)];
     pub mod log: [gpu, memory, platform] => [];
     pub mod memory: [disk, engine, gpu, image, log, model, platform, resources, tuning] => [patch(memory), patch(kv)];
     pub mod model: [disk, engine, gpu, image, log, memory, platform, resources] => [];
-    pub mod net: [nic, resources, tuning] => [patch(net)];
+    #[path = "net/stack.rs"] pub mod tcp: [nic, resources, tuning] => [patch(net)];
+    pub mod net: [tcp] => [];
     pub mod nic: [log, memory, pci, platform, resources] => [];
     pub mod pci: [memory, platform, resources] => [];
     pub mod platform: [disk, engine, gpu, image, log, memory, model, pci, resources, server] => [];

@@ -29,6 +29,10 @@ class FileUnit:
         self.path.write_text(undo['old'])
 
 
+    def restored(self, action, undo):
+        return self.path.read_text() == undo["old"]
+
+
 class TransactionsTest(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
@@ -107,4 +111,48 @@ class TransactionsTest(unittest.TestCase):
             tx.rollback()
             self.assertEqual(self.file.read_text(), 'model')
             tx.rollback()
+            self.assertEqual(self.file.read_text(), 'old')
+
+    def test_apply_cannot_rewrite_the_registered_inverse(self):
+        class Mutator(FileUnit):
+            def apply(self, action, payload, undo):
+                super().apply(action, payload, undo)
+                undo['old'] = 'corrupted'
+        self.units['disk'] = Mutator(self.file)
+        with self.open() as tx:
+            tx.run(self.change, lambda: True)
+        with self.open() as tx:
+            tx.rollback()
+        self.assertEqual(self.file.read_text(), 'old')
+
+    def test_rollback_all_resumes_after_interrupted_undo(self):
+        with self.open() as tx:
+            tx.run(self.change, lambda: True)
+            tx.run([('disk', 'write', {'value': 'latest'})], lambda: True)
+        class Stop(FileUnit):
+            def undo(self, action, undo):
+                super().undo(action, undo)
+                os._exit(42)
+        child = os.fork()
+        if not child:
+            self.units['disk'] = Stop(self.file)
+            with self.open() as tx:
+                tx.rollback_all()
+            os._exit(3)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 42)
+        with self.open() as tx:
+            self.assertFalse(tx.data['retained'])
+            self.assertEqual(self.file.read_text(), 'old')
+
+    def test_silent_undo_failure_blocks_until_readback(self):
+        class NoWrite(FileUnit):
+            def undo(self, action, undo):
+                undo['old'] = self.path.read_text()
+        self.units['disk'] = NoWrite(self.file)
+        with self.open() as tx:
+            with self.assertRaisesRegex(RuntimeError, 'readback'):
+                tx.run(self.change, lambda: False)
+            self.assertEqual(tx.data['pending'][0][2]['old'], 'old')
+        self.units['disk'] = FileUnit(self.file)
+        with self.open():
             self.assertEqual(self.file.read_text(), 'old')
