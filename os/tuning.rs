@@ -257,7 +257,7 @@ pub(crate) fn assign(meta: &mut Metadata, class: Class, share: Option<u64>, auto
     }
 }
 
-fn apply((meta, instance): &mut Target, fields: &[Field], patch: &knobs::Patch) -> Result<()> {
+fn apply((meta, instance): &mut Target, fields: &[Field], patch: &knobs::Patch, guarded: bool) -> Result<()> {
     let mut limits = instance.limits;
     let mut policy = instance.policy;
     let mut table = instance.configured_placement;
@@ -293,7 +293,9 @@ fn apply((meta, instance): &mut Target, fields: &[Field], patch: &knobs::Patch) 
         }
         placement |= matches!(f.name, "policy" | "pcie_num" | "ram_keep" | "prefill" | "tail_skip");
     }
-    if (auto == Some(true) && share.is_some()) || (ram_auto == Some(true) && ram_share.is_some()) {
+    // A versioned inverse seeds the former grant and releases the manual
+    // override in one owner turn. The next automatic publication may resize it.
+    if !guarded && ((auto == Some(true) && share.is_some()) || (ram_auto == Some(true) && ram_share.is_some())) {
         return Err(Error::Invalid);
     }
     let private = patch.iter().any(Option::is_some);
@@ -375,7 +377,7 @@ pub(crate) unsafe fn control(
             }
             if let (Some(owner), Some(fields)) = (&mut owner, &local) {
                 if fields.iter().any(|field| field.changed) || patch.iter().any(Option::is_some) {
-                    apply(owner, fields, &patch)?;
+                    apply(owner, fields, &patch, text.starts_with("_revision="))?;
                 }
             }
             // No fallible operation remains. Publish the descriptor and its own

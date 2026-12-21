@@ -96,6 +96,10 @@ POST advances the revision once, including a POST containing only the
 guard. This lets a recovering controller invalidate a delayed write even
 when it still sees the original values. Older clients may omit the guard.
 Separate lifecycle and compatibility routes do not advance this counter.
+A versioned patch can restore the original byte grant and automatic mode
+together, for example `_revision=12&ram_share=4096&ram_auto=1`. The next
+policy publication may resize that grant. A legacy unguarded request
+combining a fixed target with automatic mode remains invalid.
 Use one management writer for the entire trial.
 
 The owner validates the whole patch in one turn. Check `accepted` in the
