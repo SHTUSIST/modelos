@@ -153,3 +153,43 @@ class WarmTransfer(unittest.TestCase):
                 print(json.dumps(dict(text='second', input_ids=[3] * 128)), file=out)
             request = json.loads(replace.probe_body(corpus, None))
             self.assertEqual((request['text'], request['sampling_params']['max_new_tokens']), ('first', 1))
+
+    def test_checkpoint_requires_private_snapshot_storage(self):
+        from eval.checkpoint import provision
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / 'cache.raw'
+            drive.write_bytes(bytes(4096))
+            cmd = ['-drive', f'if=none,id=cache,format=raw,file={drive}',
+                   '-drive', 'if=none,id=model,format=raw,readonly=on,file=model.raw']
+            overlays = provision(cmd, root)
+            self.assertIn('format=qcow2', cmd[1])
+            self.assertEqual(cmd[3], 'if=none,id=model,format=raw,readonly=on,file=model.raw')
+            self.assertTrue(overlays[drive].exists())
+            with self.assertRaises(ValueError):
+                provision(['-device', 'vfio-pci,host=0000:00:00.0'], root)
+
+    def test_checkpoint_gate_rejects_undurable_or_foreign_state(self):
+        from eval.checkpoint import validate
+        for row in [dict(state=1, generation=4), dict(state=2, generation=3)]:
+            with self.assertRaises(RuntimeError):
+                validate(row, 3)
+        validate(dict(state=1, generation=3), 3)
+
+    def test_no_candidate_publication_without_a_checkpoint_monitor(self):
+        from eval import replace
+        import json
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            device = Path(tmp) / 'warm.bin'
+            replace.attach(device)
+            device.with_suffix('.json').write_text(json.dumps({'generation': 0}))
+            with replace.channel(device) as buf:
+                buf[8] = replace.READY
+            run = subprocess.run([sys.executable, '-m', 'eval.replace', device,
+                                  '--generation', '0', '--candidate', 'next'], capture_output=True)
+            self.assertIn(b'no checkpoint monitor', run.stderr)
+            with replace.channel(device) as buf:
+                self.assertEqual(replace.status(buf)['state'], replace.READY)
+                self.assertEqual(buf[4096:4104], bytes(8))

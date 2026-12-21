@@ -85,7 +85,23 @@ across retries. After CPU and device work drains, each AP acknowledges
 leaving the dispatch loop before the BSP sends INIT. A failed rendezvous
 requires a cold restart.
 
-### Running a trusted update
+### Checkpoint coverage
+
+The host refuses to publish an ELF without a rollback checkpoint. This
+changes the earlier draft. The current serving topology uses NVMe and
+VFIO. It can boot and expose status, but the update command refuses this
+topology. QEMU 10.2.1 rejected savevm on the emulated NVMe controller.
+Physical GPU state requires a device-specific save and restore backend.
+For a working virtio-only exercise see the [KVM test](../../tests/warm/README.md).
+
+For a snapshot-capable guest, keep the guest process, private monitor,
+overlays and backing files alive. Provide space for guest RAM and disk
+changes. Isolate clients and drain external traffic before starting a
+trial. Restoring QEMU cannot withdraw packets or rewind a remote peer.
+State lost before the checkpoint, including older evictions, cannot be
+reconstructed. A QEMU process or host failure is outside this protocol.
+
+### Inspecting a serving boot
 
 Use a prepared Workspace with the matching Linux role, capture, GPU and
 read-only model disks. Start from a cold build that already contains this
@@ -103,8 +119,9 @@ same-slot NVIDIA audio function. This does not change driver bindings,
 the captured GPU identity or the GPU lock. The original boot capture
 must still match the card.
 
-Use the evidence directory printed by the server. In a second shell on
-the same host, select the candidate source in the build worktree and run
+Use the evidence directory printed by the server. Inspect the boot and
+prepare the candidate in a second shell. The final command requires a
+checkpoint-capable guest.
 
 ```sh
 device="$evidence/guest/warm.bin"
@@ -129,7 +146,8 @@ executable images. The optional probe submits the same greedy request
 before and after the jump. Its result reports both token sequences,
 mismatch count, first differing index, weight hits and misses, and elapsed
 time from publication to readiness and to the first returned token.
-An interrupted probe cannot undo a successful transfer. Add
+A timeout, probe failure, incomplete budget or output mismatch triggers
+rollback. The optional probe does not validate unobserved requests. Add
 `--cold-corpus "$corpus"` to reuse the first 128-ID text and single
 output token of the cold test. Otherwise the prompt requests 32 tokens.
 Compare both IDs and text against the independent cold receipt.
@@ -152,7 +170,7 @@ requests. It finishes buffered work and waits for replies and GPU work to
 drain. A refusal before sealing releases the staged image and keeps the
 old service. After sealing, the owner stops the emulated NIC and disks,
 detaches runtime GPU mappings, stops the other cores and enters the new
-image. A failure after sealing needs a cold restart. Never overwrite a
+image. After sealing, only the host can restore the checkpoint. Never overwrite a
 timed-out command. The new owner publishes readiness after the network
 and all boot Instances are ready. Clients reconnect. TCP sessions, KV,
 loaded policies and live tuning changes do not migrate.
@@ -160,3 +178,23 @@ loaded policies and live tuning changes do not migrate.
 The [KVM test](../../tests/warm/README.md) covers CPU and emulated device
 transitions. Physical GPU takeover, firmware continuity and equivalent
 inference still require a device run.
+
+### Keep or restore a whole image
+
+The controller pauses the vCPUs, saves RAM, device state and writable
+qcow2 overlays, then persists a pending receipt before it releases the
+candidate. A successful update retains one predecessor. A second update
+requires an explicit decision. Use the reported `receipt_generation` even
+if a controller died after the jump and the live generation differs.
+
+```sh
+python3 -m eval.replace "$device"
+python3 -m eval.replace "$device" --generation "$receipt_generation" --rollback
+```
+
+Use `--commit` instead of `--rollback` to discard the previous image once
+the retained candidate passes evaluation. A preparing or pending update
+only accepts rollback. If commit was interrupted, repeat commit. A load
+error leaves the VM stopped for investigation. Do not reuse an old receipt
+on another boot. Roll back controller-side trials separately before a
+whole-image update and start a fresh control session after switching.

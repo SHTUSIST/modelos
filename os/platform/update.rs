@@ -125,7 +125,7 @@ unsafe fn stop_master(bdf: u32) -> Result<()> {
 /// # Safety
 /// Sole boot core after all submissions have stopped. Keep every DMA buffer
 /// pinned, even on error, until the device is quiescent or the VM resets.
-pub unsafe fn stop_io() -> Result<()> {
+pub unsafe fn stop_virtio() -> Result<()> {
     use pci::virtio::{common::DEVICE_STATUS, registers};
     let deadline = envelope::role_now_ns().saturating_add(5_000_000_000);
     for &(bdf, common) in &*core::ptr::addr_of!(VIRTIO) {
@@ -136,6 +136,15 @@ pub unsafe fn stop_io() -> Result<()> {
         }
         stop_master(bdf)?;
     }
+    Ok(())
+}
+
+/// Quiesce the serving topology, which also requires a System NVMe device.
+/// # Safety
+/// Same ownership and DMA lifetime requirements as `stop_virtio`.
+pub unsafe fn stop_io() -> Result<()> {
+    stop_virtio()?;
+    let deadline = envelope::role_now_ns().saturating_add(5_000_000_000);
     let (bdf, bar) = NVME.ok_or(Error::State)?;
     let cc = bar.add(0x14).cast::<u32>();
     let status = bar.add(0x1c).cast::<u32>();

@@ -365,6 +365,8 @@ class Guest:
         self.qmp_socket = None
         self.qmp_file = None
         self.qmp_directory = None
+        self.warm_monitor = None
+        self.warm_overlays = {}
         self.qmp_mutex = threading.RLock()
         self.stop = threading.Event()
         self.watcher = None
@@ -654,9 +656,18 @@ class Guest:
                 from eval.replace import attach, session
                 if isinstance(self.nvme, str):
                     raise ValueError("warm replacement requires emulated system NVMe")
+                from eval.checkpoint import provision
+                monitor = None
+                if any(arg.startswith(("vfio-", "nvme,")) for arg in self.command):
+                    self.record["warm_checkpoint"] = "unavailable: non-migratable device"
+                else:
+                    self.warm_overlays = provision(self.command, self.run_dir)
+                    self.warm_monitor = tempfile.TemporaryDirectory(prefix="modelos-warm-")
+                    monitor = Path(self.warm_monitor.name) / "control"
+                    self.command += ["-qmp", f"unix:{monitor},server=on,wait=off"]
                 session(self.run_dir / "warm.bin", json.loads((paths["build"] / "build-done.json").read_text()),
-                        [self.disk, self.firmware_disk, *self.data_disks])
-                self.command += attach(self.run_dir / "warm.bin")
+                        [self.disk, self.firmware_disk, *self.data_disks], monitor)
+                self.command += attach(self.run_dir / "warm.bin", checkpoint=monitor is not None)
                 if self.gpu:
                     from eval.replace import trace_args
                     self.command += trace_args(self.run_dir / "warm.trace")
@@ -840,11 +851,18 @@ class Guest:
         # actual post-QEMU volume in this job before any input cleanup.
         for index,path in enumerate(self.writable_disks):
             output=self.run_dir/("cache-output-%d.raw"%index)
-            subprocess.run(["cp","--reflink=auto","--sparse=always",str(path),str(output)],check=True)
+            overlay = self.warm_overlays.get(Path(path).resolve())
+            if overlay:
+                subprocess.run(["qemu-img", "convert", "-O", "raw", overlay, output], check=True)
+            else:
+                subprocess.run(["cp","--reflink=auto","--sparse=always",str(path),str(output)],check=True)
             self.record["cache_devices"][index]["output"]=str(output)
         for f in [self.qmp_file, self.qmp_socket, self.log]:
             if f:
                 f.close()
+        if self.warm_monitor is not None:
+            self.warm_monitor.cleanup()
+            self.warm_monitor = None
         if self.qmp_directory is not None:
             self.qmp_directory.cleanup()
             self.qmp_directory = None

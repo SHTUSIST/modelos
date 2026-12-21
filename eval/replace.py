@@ -17,7 +17,7 @@ MAGIC = b'MOSWARM1'
 OFFLINE, READY, SUBMITTED, DRAINING, TRANSFERRING, FAILED, REJECTED = range(7)
 
 
-def attach(path):
+def attach(path, checkpoint=False):
     """Create a fresh, host-private QEMU shared device, never reuse stale commands."""
     path = Path(path).absolute()
     if ',' in str(path):
@@ -26,7 +26,7 @@ def attach(path):
         file.truncate(SIZE)
         file.write(MAGIC)
     return ['-object', f'memory-backend-file,id=warm-os,size={SIZE},share=on,mem-path={path}',
-            '-device', 'ivshmem-plain,memdev=warm-os']
+            '-device', 'ivshmem-plain,memdev=warm-os' + (',master=on' if checkpoint else '')]
 
 
 @contextlib.contextmanager
@@ -144,12 +144,14 @@ def checked_image(receipt, cold, candidate, disks):
     return image
 
 
-def session(device, cold, disks):
+def session(device, cold, disks, monitor=None):
     """Store immutable input identities beside the private device."""
     rows = [disk_identity(d) for d in disks if d is not None]
     if not rows or any(row.get('missing') for row in rows) or not cold.get('pass_'):
         raise ValueError('a cold build and its immutable disks are required')
     state = dict(cold=cold['repo'], running=cold['repo'], generation=0, disks=rows, reuse_weights=True)
+    if monitor:
+        state['monitor'] = str(monitor)
     with device.with_suffix('.json').open('x') as stream:
         json.dump(state, stream)
 
@@ -209,7 +211,10 @@ def main():
     from eval.live import changes, cold_reasons, touches, WEIGHTS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('device', type=Path)
-    parser.add_argument('--candidate', help='full commit in the warm build receipt')
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--rollback', action='store_true', help='restore the retained or interrupted image')
+    action.add_argument('--commit', action='store_true', help='release the retained predecessor')
+    action.add_argument('--candidate', help='full commit in the warm build receipt')
     parser.add_argument('--generation', type=int)
     parser.add_argument('--timeout', type=float, default=60)
     parser.add_argument('--probe-url', help='compare greedy /generate token IDs across the replacement')
@@ -220,13 +225,28 @@ def main():
     if not 0 < args.timeout < float('inf'):
         parser.error('timeout must be finite and positive')
     with channel(args.device) as buf:
-        if not args.candidate:
-            print(json.dumps(status(buf)))
-            return
+        from eval import checkpoint
         path = args.device.with_suffix('.json')
         current = json.loads(path.read_text())
+        if not (args.candidate or args.rollback or args.commit):
+            print(json.dumps(dict(status(buf), checkpoint=current.get('undo', {}).get('phase'),
+                                  checkpoint_available=bool(current.get('monitor')),
+                                  receipt_generation=current['generation'])))
+            return
         if current['generation'] != args.generation:
-            parser.error('provide the current --generation to apply this candidate')
+            parser.error('provide the current receipt --generation')
+        if not current.get('monitor'):
+            parser.error('no checkpoint monitor for this boot')
+        if args.rollback or args.commit:
+            if 'undo' not in current:
+                parser.error('no retained or pending update')
+            with checkpoint.monitor(current['monitor'], args.device, args.timeout) as call:
+                point = checkpoint.Checkpoint(call, path, lambda: status(buf))
+                point.finish(current, args.rollback)
+                print(json.dumps(status(buf)))
+            return
+        if 'undo' in current:
+            parser.error('commit or roll back the previous change first')
         files = changes(current['running'], args.candidate)
         reasons = cold_reasons(files)
         if reasons:
@@ -245,32 +265,34 @@ def main():
             before, _, before_text = probe(args.probe_url, body, time.monotonic(), args.timeout)
         trace = args.device.with_suffix('.trace')
         sample = reset_sample(trace)
-        start = time.monotonic()
-        publish(buf, data, args.generation, reuse)
-        try:
-            row = wait(buf, args.generation + 1, args.timeout)
-        except (RuntimeError, TimeoutError):
-            print(json.dumps(dict(status(buf), vfio_reset_events=reset_events(trace, sample))))
-            raise
-        if not frequency or row['ticks_per_second'] != frequency:
-            raise RuntimeError(f"clock mismatch after warm entry: {row}")
-        result = dict(row, application='warm-reuse' if reuse else 'warm-reload',
-                      seconds_to_ready=time.monotonic() - start,
-                      running=current['running'], candidate=args.candidate)
-        current.update(running=args.candidate, generation=row['generation'], reuse_weights=receipt['reuse_weights'])
-        tmp = path.with_suffix('.next')
-        tmp.write_text(json.dumps(current))
-        tmp.replace(path)
-        # Persist the new generation even when a subsequent HTTP probe fails.
-        try:
-            if args.probe_url:
-                after, elapsed, after_text = probe(args.probe_url, body, start, args.timeout)
-                count, first = difference(before, after)
-                result.update(seconds_to_first_token=elapsed, mismatches=count, first_difference=first,
-                              before_ids=before, after_ids=after, before_text=before_text, after_text=after_text,
-                              full_budget=len(before) == len(after) == budget)
-        finally:
-            result['vfio_reset_events'] = reset_events(trace, sample)
+        with checkpoint.monitor(current['monitor'], args.device, args.timeout) as call:
+            point = checkpoint.Checkpoint(call, path, lambda: status(buf))
+            record = point.begin(current)
+            try:
+                start = time.monotonic()
+                publish(buf, data, args.generation, reuse)
+                row = wait(buf, args.generation + 1, args.timeout)
+                if row['ticks_per_second'] != frequency:
+                    raise RuntimeError(f"clock mismatch after warm entry: {row}")
+                result = dict(row, application='warm-reuse' if reuse else 'warm-reload',
+                              seconds_to_ready=time.monotonic() - start,
+                              running=current['running'], candidate=args.candidate)
+                if args.probe_url:
+                    after, elapsed, after_text = probe(args.probe_url, body, start, args.timeout)
+                    count, first = difference(before, after)
+                    result.update(seconds_to_first_token=elapsed, mismatches=count, first_difference=first,
+                                  before_ids=before, after_ids=after, before_text=before_text, after_text=after_text,
+                                  full_budget=len(before) == len(after) == budget)
+                    if count or before_text != after_text or not result['full_budget']:
+                        raise RuntimeError(f"candidate failed output comparison: {result}")
+                result['vfio_reset_events'] = reset_events(trace, sample)
+                if result['vfio_reset_events']:
+                    raise RuntimeError('unexpected device reset')
+                point.accept(record, running=args.candidate, generation=row['generation'],
+                             reuse_weights=receipt['reuse_weights'])
+            except BaseException:
+                point.finish(record, True)
+                raise
             print(json.dumps(result))
 
 

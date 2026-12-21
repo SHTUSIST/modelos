@@ -2,19 +2,12 @@
 //! The image_metadata stage end to end.
 #[path = "../../tools/native_input.rs"]
 pub mod source_input;
-extern crate std;
-
-#[allow(unused_imports)]
-use super::*;
-
-// The `image_metadata` stage end to end: a real Image page and its directory
-// in, one registered Instance out. Everything the stage needs is on the disk,
-// so this proves the image_metadata stage without a machine.
+// Exercise registration from disk metadata without a machine.
 mod image_stage {
     extern crate std;
     use super::source_input::InputHeader;
-    use std::vec;
-    use std::vec::Vec;
+    use std::{vec, vec::Vec};
+    use crate::engine::{objects::InstanceState, owner::registry};
 
     // One isolated allocator pool owns both the registry lock and the RAM
     // backing the two boot tests. Drop it only after unregistering the Image.
@@ -92,9 +85,6 @@ mod image_stage {
         reads: Vec<(u64, usize)>,
     }
     impl OneImage {
-        fn capacity(&self) -> u64 {
-            self.disk
-        }
         fn read(&mut self, offset: u64, out: &mut [u8]) -> crate::Result<()> {
             self.reads.push((offset, out.len()));
             let (data, skip) = if offset < 4096 {
@@ -114,8 +104,8 @@ mod image_stage {
         source: &mut OneImage,
         page: &mut [u8; crate::disk::nvme_device::HEADER],
         directory: &mut [u8],
-    ) -> crate::Result<(u64, [u8; 256])> {
-        let disk_bytes = source.capacity();
+    ) -> crate::Result<(u64, Vec<u8>)> {
+        let disk_bytes = source.disk;
         source.read(0, page)?;
         InputHeader::parse(page, disk_bytes).map_err(crate::Error::from)?;
         source.read(disk_bytes - 512, &mut directory[..512])?;
@@ -134,47 +124,45 @@ mod image_stage {
         directory: &[u8],
         disk_bytes: u64,
         policy: crate::Policy,
-    ) -> crate::Result<(u64, [u8; 256])> {
+    ) -> crate::Result<(u64, Vec<u8>)> {
         InputHeader::parse(page, disk_bytes).map_err(crate::Error::from)?;
         let image = crate::image::Directory::from_suffix(directory, disk_bytes)?;
         let bound = image.native.ok_or(crate::Error::Invalid)?;
         let envelope = bound.envelope();
         let name = bound.name();
-        // The server's text binding is initialized in one place, by the
-        // server root port the startup owner calls, which
-        // runs for the Image a boot actually selects. A second copy here would
-        // rebind the same component over the first, and only for the Images this
-        // function happens to parse.
+        // Text binding belongs to the server root port.
         let id = crate::engine::owner::create_from_image(&envelope, name, disk_bytes, policy, false)
             .map_err(|_| crate::Error::Invalid)?;
-        let mut recorded = [0u8; 256];
-        recorded[..name.len()].copy_from_slice(name);
-        Ok((id, recorded))
+        Ok((id, name.to_vec()))
+    }
+
+    unsafe fn check_registered(id: u64, name: &[u8], activate: bool) {
+        assert_eq!(&name[..5], b"model");
+        let instance = registry::get(id).expect("registered boot Image");
+        assert_eq!(instance.image().key(), 77);
+        assert_eq!(instance.image().bounds().max_batch, 2);
+        assert_eq!(instance.policy, crate::Policy::Deadline);
+        assert_eq!(instance.state(), InstanceState::Activating);
+        if activate {
+            instance.complete_activation();
+            assert_eq!(instance.state(), InstanceState::Ready);
+        }
+        instance.quiesce().unwrap();
+        instance.retire().unwrap();
+        registry::tests::destroy(id).unwrap();
+        assert!(registry::entries().next().is_none());
     }
 
     #[test]
     fn the_stage_reads_the_page_then_the_directory_it_names() {
         let _pool = HostPool::new(16 << 20);
         let (page, directory, disk) = image_page();
-        let mut source = OneImage {
-            page,
-            directory,
-            offset: 16384,
-            disk,
-            reads: Vec::new(),
-        };
+        let mut source = OneImage { page, directory, offset: 16384, disk, reads: Vec::new() };
         let mut header = [0u8; crate::disk::nvme_device::HEADER];
-        let mut body = vec![0u8; 8192];
         unsafe {
-            let (id, name) = create_image_from(&mut source, &mut header, &mut body)
-                .expect("a disk holding one Image is enough");
-            assert_eq!(&name[..5], b"model");
+            let (id, name) = create_image_from(&mut source, &mut header, &mut vec![0u8; 8192]).unwrap();
             assert_eq!(source.reads, vec![(0, 4096), (24064, 512), (16384, 8192)]);
-            let instance = crate::engine::owner::registry::get(id).expect("it is registered");
-            assert_eq!(instance.image().key(), 77);
-            instance.quiesce().unwrap();
-            instance.retire().unwrap();
-            crate::engine::owner::registry::tests::destroy(id).unwrap();
+            check_registered(id, &name, false);
         }
     }
 
@@ -183,31 +171,8 @@ mod image_stage {
         let _pool = HostPool::new(16 << 20);
         let (page, directory, disk) = image_page();
         unsafe {
-            let (id, name) = create_image(page, directory, disk, crate::Policy::Deadline)
-                .expect("a page and its directory are all the boot has");
-            // Registered and named by the Image rather than by the caller -
-            // and not yet ready: this stage parses and binds, while readiness
-            // follows the activation Step that copies the weights and opens
-            // the channel.
-            let instance = crate::engine::owner::registry::get(id).expect("it is registered");
-            assert_eq!(&name[..5], b"model");
-            assert_eq!(instance.image().key(), 77);
-            assert_eq!(instance.image().bounds().max_batch, 2);
-            assert_eq!(instance.policy, crate::Policy::Deadline);
-            assert_eq!(
-                instance.state(),
-                crate::engine::objects::InstanceState::Activating
-            );
-            let instance = crate::engine::owner::registry::get(id).unwrap();
-            instance.complete_activation();
-            assert_eq!(
-                instance.state(),
-                crate::engine::objects::InstanceState::Ready
-            );
-            instance.quiesce().unwrap();
-            instance.retire().unwrap();
-            crate::engine::owner::registry::tests::destroy(id).unwrap();
-            assert!(crate::engine::owner::registry::entries().next().is_none());
+            let (id, name) = create_image(page, directory, disk, crate::Policy::Deadline).unwrap();
+            check_registered(id, &name, true);
         }
     }
 }

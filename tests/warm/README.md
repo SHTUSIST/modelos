@@ -45,5 +45,31 @@ mailbox, staging and page-table transition paths. Each generation starts
 the NVMe controller, reads and checks a different 4096-byte block using
 DMA, negotiates the virtio block queues and initializes a virtio NIC.
 Before each jump the guest stops those devices and disables bus mastering.
-The NIC has no peer. This exercises queue setup and shutdown without TCP
+In the default mode the NIC has no peer. This exercises queue setup and shutdown without TCP
 traffic, a model, the serving loop or a physical GPU.
+
+### Exercise whole-image rollback
+
+```sh
+python3 tests/warm/run.py --checkpoint --head "$ROLE/head.S" --linker "$ROLE/vmlinux.lds.S"
+```
+
+This run requires qemu-img. It replaces the non-migratable NVMe fixture
+with a writable virtio cache on a private qcow2 overlay. Two independently linked images alternate between one 4096-byte write
+and two 2048-byte writes, with four and eight TCP slots respectively.
+The host connects through a loopback-only QEMU user network. Every boot
+and both restored predecessors must serve their own generation byte on a
+fresh TCP connection. No model is loaded. Before every jump the host saves
+the VM through QMP. Each generation writes a distinct
+4096-byte pattern to the same cache block and flushes it. The departing
+owner checks RAM, clears the buffer, reads the flushed block through its
+existing queue, verifies every byte and clears the buffer again.
+
+The first publisher exits with code 61 after posting its ELF. The rollback CLI
+reads the pending receipt after the successor has overwritten
+the cache. It restores generation zero. The host also rolls back a
+retained generation two to generation one. In both cases the resumed
+predecessor must pass its RAM and device checks before retry. The run
+requires 22 successful checks for 20 advances and two retries. Host time
+includes checkpoints, recovery and retries through the last report.
+Guest time can rewind on restoration. Neither clock measures inference.

@@ -10,8 +10,10 @@ modelos-core. The guest omits serving, GPU and inference code.
 import argparse
 from pathlib import Path
 import json
+import mmap
 import os
 import struct
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.paths import paths
-from eval import replace
+from eval import replace, checkpoint
 
 TARGET = "x86_64-unknown-none"
 REPORT = struct.Struct("<6Q")
@@ -29,7 +31,7 @@ FLAGS = ["-Crelocation-model=static", "-Ccode-model=kernel", "-Cno-redzone=yes",
          "-Cforce-unwind-tables=no", "-Cpanic=abort"]
 
 
-def build(directory, head, linker):
+def build(directory, head, linker, protect=False):
     def run(*args):
         subprocess.run(args, cwd=directory, check=True)
 
@@ -37,14 +39,15 @@ def build(directory, head, linker):
                     "os/Cargo.toml", "--features", "kernel"], cwd=ROOT, check=True,
                    env=dict(os.environ, RUSTFLAGS=" ".join(FLAGS)))
     cargo = paths["build"] / "cargo" / TARGET / "release"
-    subprocess.run(["rustc", "--edition=2021", "--crate-type=staticlib", "--target", TARGET,
-        "-O", *FLAGS, *(["--cfg", "role_head"] if head else []),
-        "--extern", f"modelos_core={cargo}/libmodelos_core.rlib",
-        "-L", f"dependency={cargo}/deps", HERE / "guest.rs", "-o", directory / "guest.a"], cwd=ROOT, check=True)
     run("as", "--64", head.resolve() if head else HERE / "entry.S", "-o", "entry.o")
     run("as", "--64", HERE / "probe.S", "-o", "probe.o")
-    run("ld.lld", "--gc-sections", "-T", linker.resolve() if linker else HERE / "link.lds",
-        "-o", "guest.elf", "entry.o", "probe.o", "guest.a")
+    for output, variant in [("guest.elf", [])] + ([("split.elf", ["--cfg", "split_cache"])] if protect else []):
+        subprocess.run(["rustc", "--edition=2021", "--crate-type=staticlib", "--target", TARGET,
+            "-O", *FLAGS, *variant, *(["--cfg", "checkpoint"] if protect else []), *(["--cfg", "role_head"] if head else []),
+            "--extern", f"modelos_core={cargo}/libmodelos_core.rlib",
+            "-L", f"dependency={cargo}/deps", HERE / "guest.rs", "-o", directory / "guest.a"], cwd=ROOT, check=True)
+        run("ld.lld", "--gc-sections", "-T", linker.resolve() if linker else HERE / "link.lds",
+            "-o", output, "entry.o", "probe.o", "guest.a")
     # The role linker may use a different physical load address from the shim.
     symbols = subprocess.check_output(["nm", "--defined-only", "guest.elf"], cwd=directory, text=True)
     bounds = {name: int(value, 16) - 0xffffffff80000000
@@ -57,7 +60,17 @@ def build(directory, head, linker):
     run("ld", "-m", "elf_i386", "-Ttext=0x100000", "-o", "start", "start.o")
 
 
-def run_guest(directory, cpus):
+def probe_owner(directory, device, generation):
+    with checkpoint.monitor(directory / "control", device, 10) as call:
+        info = call("human-monitor-command", **{"command-line": "info usernet"})
+        port, = [int(row.split()[3]) for row in info.splitlines() if "TCP[HOST_FORWARD]" in row]
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+        if conn.recv(1) != bytes([generation]):
+            raise RuntimeError("TCP response from wrong image")
+    print(json.dumps({"tcp_generation": generation}), flush=True)
+
+
+def run_guest(directory, cpus, protect=False):
     device = directory / "mailbox"
     with (directory / "system.raw").open("wb") as disk:
         for marker in range(1, 22):
@@ -67,29 +80,49 @@ def run_guest(directory, cpus):
         disk.truncate(16 << 20)
     command = ["qemu-system-x86_64", "-accel", "kvm", "-cpu", "host", "-m", "256M",
                "-smp", str(cpus), "-nodefaults", "-no-reboot", "-display", "none",
-               "-kernel", "start", *replace.attach(device), *replace.trace_args(directory / "warm.trace"), "-device", "loader,file=guest.elf",
+               "-kernel", "start", *replace.attach(device, checkpoint=protect), *replace.trace_args(directory / "warm.trace"), "-device", "loader,file=guest.elf",
                "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-debugcon", "stdio",
                "-drive", "if=none,id=system,file=system.raw,format=raw",
                "-device", "nvme,drive=system,serial=warm-test",
-               "-drive", "if=none,id=cache,file=cache.raw,format=raw",
+               "-drive", f"if=none,id=cache,file={directory}/cache.raw,format=raw",
                "-device", "virtio-blk-pci,drive=cache,disable-legacy=on",
                "-device", "virtio-net-pci,disable-legacy=on",
                "-serial", "file:serial.log"]
+    if protect:
+        at = command.index("nvme,drive=system,serial=warm-test")
+        del command[at - 3:at + 1]
+        command[command.index("virtio-net-pci,disable-legacy=on")] += ",netdev=peer"
+        command += ["-netdev", "user,id=peer,restrict=on,hostfwd=tcp:127.0.0.1:0-:8000"]
+        checkpoint.provision(command, directory)
+        command += ["-qmp", "unix:control,server=on,wait=off"]
     print(json.dumps({"command": command}), flush=True)
     rows = []
-    candidate = bytearray((directory / "guest.elf").read_bytes())
-    marker = struct.pack("<Q", 0x475452414e530000)
-    if candidate.count(marker) != 1:
-        raise RuntimeError("cannot locate the test image generation instruction")
-    immediate = candidate.index(marker)
-    with replace.channel(device) as mailbox, subprocess.Popen(
+    images = [(directory / "guest.elf").read_bytes()]
+    if protect:
+        images.append((directory / "split.elf").read_bytes())
+
+    def candidate(number):
+        image = bytearray(images[number % len(images)])
+        marker = struct.pack("<Q", 0x475452414e530000)
+        if image.count(marker) != 1:
+            raise RuntimeError("cannot locate the test image generation instruction")
+        struct.pack_into("<H", image, image.index(marker), number)
+        return image
+
+    # The test owner maps the transport. Separate CLI processes take its
+    # advisory lock for recovery and commit, with no concurrent publisher.
+    with device.open("r+b") as backing, mmap.mmap(backing.fileno(), 0) as mailbox, subprocess.Popen(
             command, cwd=directory, stdout=subprocess.PIPE) as guest:
         try:
             import selectors
             with selectors.DefaultSelector() as selector:
                 selector.register(guest.stdout, selectors.EVENT_READ)
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + (90 if protect else 30)
                 data = b""
+                restored = set()
+                receipt = device.with_suffix(".json")
+                if protect:
+                    checkpoint.store(receipt, dict(generation=0, monitor=str(directory / "control")))
                 while len(rows) < 21 and selector.select(max(0, deadline - time.monotonic())):
                     chunk = os.read(guest.stdout.fileno(), REPORT.size - len(data))
                     if not chunk:
@@ -109,22 +142,66 @@ def run_guest(directory, cpus):
                         rows.append(row)
                         if status["generation"] != generation:
                             raise RuntimeError("wrong generation in shared device")
-                        if generation == 0:
+                        if protect:
+                            probe_owner(directory, device, generation)
+                        if protect and generation == 0:
+                            # Kill the publisher without closing the transaction.
+                            child = os.fork()
+                            if child == 0:
+                                try:
+                                    with checkpoint.monitor(directory / "control", device, 10) as call:
+                                        point = checkpoint.Checkpoint(call, receipt, lambda: replace.status(mailbox))
+                                        point.begin(json.loads(receipt.read_text()))
+                                        replace.publish(mailbox, candidate(1), 0, False)
+                                        os._exit(61)
+                                except BaseException:
+                                    os._exit(2)
+                            if os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) != 61:
+                                raise RuntimeError("publisher did not reach its crash point")
+                            data = b""
+                            continue
+                        if protect:
+                            current = json.loads(receipt.read_text())
+                            rollback = generation in (1, 2) and generation not in restored
+                            if not rollback or generation == 2:
+                                with checkpoint.monitor(directory / "control", device, 10) as call:
+                                    point = checkpoint.Checkpoint(call, receipt, lambda: replace.status(mailbox))
+                                    point.accept(current, generation=generation)
+                                current = json.loads(receipt.read_text())
+                            subprocess.run([sys.executable, "-m", "eval.replace", device,
+                                            "--generation", str(current["generation"]),
+                                            "--rollback" if rollback else "--commit"],
+                                           cwd=ROOT, check=True, timeout=15, stdout=subprocess.PIPE)
+                            if rollback:
+                                rows.pop()
+                                restored.add(generation)
+                                generation -= 1
+                                probe_owner(directory, device, generation)
+                                print(json.dumps({"restored": replace.status(mailbox),
+                                                  "phase": current["undo"]["phase"]}), flush=True)
+                            with checkpoint.monitor(directory / "control", device, 10) as call:
+                                if generation < 20:
+                                    point = checkpoint.Checkpoint(call, receipt, lambda: replace.status(mailbox))
+                                    point.begin(json.loads(receipt.read_text()))
+                                else:
+                                    call('quit')
+                        if not protect and generation == 0:
                             replace.publish(mailbox, b"bad ELF", 0, False)
                             while replace.status(mailbox)["state"] != replace.REJECTED:
                                 if time.monotonic() >= deadline:
                                     raise RuntimeError("malformed candidate was not rejected")
                                 time.sleep(.001)
                         if generation < 20:
-                            struct.pack_into("<H", candidate, immediate, generation + 1)
-                            replace.publish(mailbox, candidate, generation, False)
+                            replace.publish(mailbox, candidate(generation + 1), generation, False)
                         data = b""
             result = guest.wait(timeout=2)
         finally:
             if guest.poll() is None:
                 guest.kill()
             print((directory / "serial.log").read_text(errors="replace"), file=sys.stderr)
-    if result != 33 or [r["generation"] for r in rows] != list(range(21)):
+    if protect and (restored != {1, 2} or (directory / "serial.log").read_text().count("WARM_CACHE_VERIFIED") != 22):
+        raise RuntimeError("missing resumed device checks")
+    if result != (0 if protect else 33) or [r["generation"] for r in rows] != list(range(21)):
         raise RuntimeError(f"unexpected guest exit {result} after {len(rows)} entries")
     for prev, row in zip(rows, rows[1:]):
         if row["hz"] != rows[0]["hz"] or not row["hz"] or row["guest_ns"] <= prev["guest_ns"]:
@@ -139,10 +216,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--head", type=Path, help="role head.S from the Linux workspace")
     parser.add_argument("--linker", type=Path, help="role vmlinux.lds.S for --head")
+    parser.add_argument("--checkpoint", action="store_true")
     args = parser.parse_args()
     if args.linker and not args.head:
         parser.error("--linker requires --head")
     paths["build"].mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=paths["build"]) as staging:
-        build(Path(staging), args.head, args.linker)
-        run_guest(Path(staging), 3 if args.head else 1)
+        build(Path(staging), args.head, args.linker, args.checkpoint)
+        run_guest(Path(staging), 3 if args.head else 1, args.checkpoint)
