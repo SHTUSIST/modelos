@@ -724,16 +724,20 @@ fn a_round_publishes_the_join_table_the_object_wrote() {
     assert!(plain.attach_policy(sample()).is_ok_and(|now| !now), "a Step in flight queues the object");
     assert_eq!(plain.attach_policy(sample()), Ok(false));
     assert_eq!((plain.updates.superseded, plain.updates.queued), (2, 3));
+    assert_eq!(plain.rollback_policy(2), Err(Error::State));
+    plain.rollback_policy(3).unwrap();
+    assert_eq!((plain.updates.rolled_back, plain.updates.queued, plain.updates.active), (3, 0, 1));
+    assert_eq!(plain.attach_policy(sample()), Ok(false));
     assert_eq!(plain.policy_table(), before, "the sealed Step keeps the table it was prepared with");
     plain.engine.planned_slot = Some((Phase::Decode, 0, host::slots().reserve().unwrap()));
     assert!(plain.poll_step(&mut [None; 4], 0).is_ok_and(|events| events == Some(1)) && !plain.step_in_flight() && plain.pending_policy.is_none() && plain.engine.planned_slot.is_none(), "the object installs when the last Step retires, with no later submit");
-    assert_eq!((plain.updates.active, plain.updates.queued), (3, 0));
+    assert_eq!((plain.updates.active, plain.updates.queued), (4, 0));
     assert!(plain.policy_table().pcie_num == 3 && plain.engine.native.as_deref().unwrap().join_policy().is_none());
     let default = crate::policy::loaded::Policy::new(crate::policy::loaded::DEFAULT).unwrap();
     assert_eq!(plain.attach_policy(Box::new(default)), Ok(true));
     assert_eq!(plain.policy_table(), before, "an unrelated object starts from operator settings");
     crate::tuning::select(&mut plain, Policy::Lru, Policy::Lru.placement()).unwrap();
-    plain.rollback_policy(4).unwrap();
+    plain.rollback_policy(5).unwrap();
     assert_eq!(plain.policy_table(), Policy::Lru.placement());
 }
 

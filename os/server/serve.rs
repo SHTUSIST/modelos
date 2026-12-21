@@ -830,22 +830,30 @@ fn write_live_control(
             let body = write.then(|| &connection.input[connection.length..connection.length + connection.body]);
             unsafe { crate::tuning::control(json, instance, body, live) }
         }
-        Route::PolicyStatus(instance) | Route::PolicyRollback { instance, .. } => {
+        Route::PolicyStatus(instance) | Route::PolicyRollback { instance, .. } | Route::PolicyCancel { instance, .. } => {
             let result = unsafe { engine::owner::registry::get(instance) }.and_then(|live| {
                 if let Route::PolicyRollback { expected, .. } = route {
                     live.rollback_policy(expected)?;
+                } else if let Route::PolicyCancel { next, .. } = route {
+                    live.updates.cancel_next(next)?;
                 }
                 Ok(&live.updates)
             });
             match result {
                 Ok(u) => write!(json, concat!(
                     r#"{{"accepted":true,"latest":{},"active":{},"previous":{},"queued":{},"superseded":{},"#,
-                    r#""failed":{},"rolled_back":{},"migrated":{}}}"#),
-                    u.latest, u.active, u.previous, u.queued, u.superseded, u.failed, u.rolled_back, u.migrated),
+                    r#""failed":{},"rolled_back":{},"migrated":{},"can_rollback":{}}}"#),
+                    u.latest, u.active, u.previous, u.queued, u.superseded, u.failed, u.rolled_back, u.migrated, u.can_rollback()),
                 Err(error) => write!(json, r#"{{"accepted":false,"error":{}}}"#, error as u32),
             }
         }
-        Route::PolicyObject { instance } => {
+        Route::PolicyObject { instance, expected } => {
+            if let Some(ticket) = expected {
+                let current = unsafe { engine::owner::registry::get(instance) };
+                if !current.is_ok_and(|i| i.updates.latest == ticket && i.updates.queued == 0 && !i.updates.can_rollback()) {
+                    return write!(json, r#"{{"accepted":false,"error":{}}}"#, Error::State as u32);
+                }
+            }
             let body = &connection.input[connection.length..connection.length + connection.body];
             let result = unsafe { engine::attach_policy(instance, body) };
             let update = unsafe { engine::owner::registry::get(instance) }.map_or(0, |live| live.updates.latest);
@@ -890,13 +898,29 @@ fn write_live_control(
                 result.is_ok(), policy.name().to_str().unwrap_or("unknown"), placement.lru != 0,
                 placement.pcie_num, result.err().map_or(0, |error| error as u32))
         }
-        Route::OwnerObjectStatus => {
+        Route::OwnerObjectStatus | Route::OwnerRollback(_) | Route::OwnerCancel(_) => {
+            let mut live = live;
+            let accepted = match route {
+                Route::OwnerCancel(next) => live.as_ref().is_some_and(|l| l.owner.previous().is_none())
+                    && engine::owner_loop::cancel_next(next),
+                Route::OwnerRollback(ticket) => live.as_deref_mut().is_some_and(|l| l.rollback_owner(ticket)),
+                _ => true,
+            };
             let (ticket, active, rejected, state) = engine::owner_loop::install_status();
-            write!(json, "{{\"ticket\":{ticket},\"state\":\"{state}\",\"active\":{active},\"rejected\":{rejected}}}")
+            let rolled_back = engine::owner_loop::rolled_back();
+            write!(json, r#"{{"accepted":{accepted},"ticket":{ticket},"state":"{state}","active":{active},"rejected":{rejected},"rolled_back":{rolled_back},"previous":"#)?;
+            match live.and_then(|l| l.owner.previous()) {
+                Some(previous) => write!(json, "{previous}}}"),
+                None => json.write_str("null}"),
+            }
         }
-        Route::OwnerObject => {
+        Route::OwnerObject(expected) => {
             let body = &connection.input[connection.length..connection.length + connection.body];
-            let (_, active, _, _) = engine::owner_loop::install_status();
+            let (ticket, active, _, state) = engine::owner_loop::install_status();
+            if ticket == u64::MAX || expected.is_some_and(|value| value != ticket
+                || state == "staged" || live.as_ref().is_none_or(|l| l.owner.previous().is_some())) {
+                return write!(json, r#"{{"accepted":false,"error":{}}}"#, Error::State as u32);
+            }
             match engine::policy::loaded::OwnerPolicy::new(body) {
                 Ok(object) => {
                     let bytes = object.bytes();

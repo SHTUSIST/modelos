@@ -100,15 +100,19 @@ pub enum Route {
     CancelTraining(u64),
     PolicyStatus(u64),
     PolicyRollback { instance: u64, expected: u64 },
+    PolicyCancel { instance: u64, next: u64 },
     PolicyObject {
         instance: u64,
+        expected: Option<u64>,
     },
     Policy {
         instance: u64,
         policy: crate::engine::Policy,
     },
     /// Stage a cross-Instance scheduler or read the latest trial result.
-    OwnerObject,
+    OwnerObject(Option<u64>),
+    OwnerRollback(u64),
+    OwnerCancel(u64),
     OwnerObjectStatus,
     /// Intent for newly assigned channels; a retained binding keeps affinity.
     Class {
@@ -237,9 +241,17 @@ fn route_of(method: &str, path: &str) -> Option<Route> {
                 let id = instance_id(id)?;
                 (match method { "POST" => Train(id), "DELETE" => CancelTraining(id), _ => Training(id) }, "GET, HEAD, POST, DELETE")
             }
+            ("policy-object", Some(args)) if args.contains('/') => {
+                let (id, expected) = args.split_once('/')?;
+                (PolicyObject { instance: instance_id(id)?, expected: Some(instance_id(expected)?) }, "POST")
+            }
             ("policy-object", Some(id)) => {
                 let instance = instance_id(id)?;
-                (if method == "POST" { PolicyObject { instance } } else { PolicyStatus(instance) }, "GET, HEAD, POST")
+                (if method == "POST" { PolicyObject { instance, expected: None } } else { PolicyStatus(instance) }, "GET, HEAD, POST")
+            }
+            ("policy-cancel", Some(args)) => {
+                let (id, next) = args.split_once('/')?;
+                (PolicyCancel { instance: instance_id(id)?, next: instance_id(next)? }, "POST")
             }
             ("policy-rollback", Some(args)) => {
                 let (id, expected) = args.split_once('/')?;
@@ -249,8 +261,11 @@ fn route_of(method: &str, path: &str) -> Option<Route> {
                 let (id, name) = operand.split_once('/')?;
                 (Policy { instance: instance_id(id)?, policy: crate::engine::Policy::named(name.as_bytes())? }, "POST")
             }
+            ("owner-cancel", Some(next)) => (OwnerCancel(instance_id(next)?), "POST"),
+            ("owner-rollback", Some(ticket)) => (OwnerRollback(instance_id(ticket)?), "POST"),
+            ("owner-object", Some(ticket)) => (OwnerObject(Some(ordinal(ticket.as_bytes())?)), "POST"),
             ("owner-object", None) => (
-                if method == "POST" { OwnerObject } else { OwnerObjectStatus }, "GET, HEAD, POST",
+                if method == "POST" { OwnerObject(None) } else { OwnerObjectStatus }, "GET, HEAD, POST",
             ),
             ("park" | "activate" | "prefix-flush" | "load" | "unload" | "prefix-spill", operand) => {
                 let verb = match verb {

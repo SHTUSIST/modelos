@@ -468,6 +468,7 @@ pub struct OwnerPolicy {
     schema: u32,
     pub(crate) knobs: super::knobs::Knobs,
     pending: Option<(u64, Loaded, u32, super::knobs::Knobs)>,
+    backup: Option<(u64, Loaded, u32, super::knobs::Knobs, alloc::vec::Vec<abi::Contender>)>,
     facts: alloc::vec::Vec<abi::Contender>,
     view: alloc::vec::Vec<abi::Contender>,
     last: alloc::vec::Vec<abi::Contender>,
@@ -487,7 +488,7 @@ impl OwnerPolicy {
             .map_or(0, |symbol| unsafe { *(symbol.into_raw() as *const u32) });
         Ok(Self {
             knobs: unsafe { super::knobs::Knobs::load(&object._object, abi::tuning::SCHEDULE_SYMBOL)? },
-            object, schema, pending: None, refusals: 0,
+            object, schema, pending: None, backup: None, refusals: 0,
             facts: Default::default(), view: Default::default(), last: Default::default(),
         })
     }
@@ -498,6 +499,17 @@ impl OwnerPolicy {
     /// Keep the incumbent until a real contender table accepts the new object.
     pub(crate) fn stage(&mut self, ticket: u64, next: Self) {
         self.pending = Some((ticket, next.object, next.schema, next.knobs));
+    }
+    pub(crate) fn previous(&self) -> Option<u64> {
+        self.backup.as_ref().map(|b| b.0)
+    }
+    pub(crate) fn cancel_trial(&mut self) {
+        self.pending = None;
+    }
+    pub(crate) fn restore(&mut self) -> Option<u64> {
+        let (ticket, object, schema, knobs, last) = self.backup.take()?;
+        (self.object, self.schema, self.knobs, self.last) = (object, schema, knobs, last);
+        Some(ticket)
     }
     /// Refuse edits to parameters that are about to be superseded.
     pub(crate) fn replacing(&self) -> bool {
@@ -546,9 +558,12 @@ impl OwnerPolicy {
         if let Some((ticket, next, schema, knobs)) = self.pending.take() {
             let high = self.decide(next.entry, schema != 0 && schema == self.schema, now);
             if let Some(high) = high {
-                self.object = next;
-                self.schema = schema;
-                self.knobs = knobs;
+                // decide swapped the old accepted rows into view. Retain them
+                // together with the exact mapping and its writable parameters.
+                use core::mem::{replace, take};
+                self.backup = Some((crate::engine::owner_loop::install_status().1,
+                    replace(&mut self.object, next), replace(&mut self.schema, schema),
+                    replace(&mut self.knobs, knobs), take(&mut self.view)));
                 crate::engine::owner_loop::finish_install(ticket, true);
                 return Some((&self.last, high));
             }

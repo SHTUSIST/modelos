@@ -89,6 +89,15 @@ inclusive integer bounds and when consumers read the value. Policy and class
 also list numeric choices. Send literal decimal pairs separated by `&`.
 Use exact integers for byte counts, including the unsigned 64-bit maximum.
 
+Successful GET and POST replies include a boot-local `revision` shared
+by all tuning URLs. To reject a stale patch, put `_revision=N` first,
+where N is the revision read before preparing the change. Every accepted
+POST advances the revision once, including a POST containing only the
+guard. This lets a recovering controller invalidate a delayed write even
+when it still sees the original values. Older clients may omit the guard.
+Separate lifecycle and compatibility routes do not advance this counter.
+Use one management writer for the entire trial.
+
 The owner validates the whole patch in one turn. Check `accepted` in the
 JSON reply. An unknown, repeated, malformed or out-of-range field rejects
 the entire patch. Changes to Step limits, policy or placement require an
@@ -229,15 +238,30 @@ generation and the most recent superseded, failed and rolled-back numbers.
 Zero means none. Poll until the returned number becomes active or terminal.
 Read back before issuing a second update, since only the last event of
 each kind is retained. A newer valid upload replaces a queued candidate.
-A device reset fails the queued update.
+A device reset fails the queued update. To prevent superseding pending work,
+POST to `policy-object/<instance>/<latest>` using the observed latest number.
+Both guarded upload and cancellation refuse an occupied rollback slot.
+The owner rejects stale generations or a queued candidate before loading
+the body. GET reports `can_rollback` for the active mapping. See also
+[cross-Instance scheduler updates](../engine/README.md).
+
+When the outcome of a guarded upload is unknown, read back its generation.
+If the counter has not advanced, POST to `policy-cancel/<instance>/<next>`
+or `owner-cancel/<next>` with the expected successor of the observed
+counter. This consumes only the next unissued ticket while no trial is
+pending, and reports it as `rolled_back`. A late guarded POST then fails.
+If cancellation lost the race, read back again before deciding whether
+to undo a staged or active update. Keep one writer across this sequence.
+The fence applies within a boot and does not identify an uploader.
 
 At the Step fence the owner transfers compatible state and tries the
 candidate's first placement round. A schema mismatch or refused round
 leaves the incumbent and its tables in place. Successful installation
 retains one previous mapping until another install, rollback or rebind.
-The last path component of a rollback must match the active generation.
-Rollback needs an idle boundary and no pending update. It restores the
-previous mapping and table while respecting newer operator settings.
+A rollback naming the queued generation cancels that upload immediately.
+A rollback naming the active generation needs an idle boundary and no
+pending update. It restores the previous mapping and table while respecting
+newer operator settings.
 Already executed work, cache movement and model output are irreversible.
 
 To carry learned state, both objects export `mos_policy_state_v1` returning

@@ -12,7 +12,7 @@ use crate::{
 };
 use core::{
     fmt::{self, Write},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
 const PER_PASS: usize = crate::gpu::device::events::PER_PASS;
@@ -323,10 +323,15 @@ fn apply((meta, instance): &mut Target, fields: &[Field], patch: &knobs::Patch) 
     Ok(())
 }
 
+// Shared by the global and all Instance URLs for this boot. Only the serving
+// owner advances this counter, in the same turn that publishes the settings.
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
 /// Safety: the caller is the serving owner and holds no registry borrow.
 pub(crate) unsafe fn control(
     out: &mut Buffer<'_>, id: Option<u64>, body: Option<&[u8]>, mut live: Option<&mut crate::engine::Live>,
 ) -> fmt::Result {
+    let mut revision = REVISION.load(Relaxed);
     let mut global = SHARED.map(Setting::read);
     let mut priority = live.as_ref().map(|engine| {
         Field::new("schedule.priority", if engine.schedule_table.priority { 1 } else { 2 }, 1, 2,
@@ -336,11 +341,19 @@ pub(crate) unsafe fn control(
         let mut owner = id.map(|id| target(id)).transpose()?;
         let mut local = owner.as_ref().map(instance_fields);
         if let Some(body) = body {
+            let next = revision.checked_add(1).ok_or(Error::State)?;
             let text = core::str::from_utf8(body).map_err(|_| Error::Invalid)?;
             let mut patch = [None; EXTENDED_PARAMETERS];
             let mut scheduler = [None; EXTENDED_PARAMETERS];
-            for pair in text.split('&') {
+            for (index, pair) in text.split('&').enumerate() {
                 let (name, raw) = pair.split_once('=').ok_or(Error::Invalid)?;
+                if index == 0 && name == "_revision" {
+                    if ordinal(raw.as_bytes()) != Some(revision) {
+                        return Err(Error::Invalid);
+                    }
+                    // A guard alone fences a delayed request after a lost reply.
+                    continue;
+                }
                 if let Some(key) = name.strip_prefix("policy.") {
                     let (_, instance) = owner.as_ref().ok_or(Error::Invalid)?;
                     instance.loaded.knobs.stage(&mut patch, key, raw)?;
@@ -361,7 +374,9 @@ pub(crate) unsafe fn control(
                     .stage(raw)?;
             }
             if let (Some(owner), Some(fields)) = (&mut owner, &local) {
-                apply(owner, fields, &patch)?;
+                if fields.iter().any(|field| field.changed) || patch.iter().any(Option::is_some) {
+                    apply(owner, fields, &patch)?;
+                }
             }
             // No fallible operation remains. Publish the descriptor and its own
             // backing cell together, independent of the order of the request.
@@ -376,6 +391,8 @@ pub(crate) unsafe fn control(
                     setting.cell.store(field.value as usize, Relaxed);
                 }
             }
+            revision = next;
+            REVISION.store(revision, Relaxed);
             local = owner.as_ref().map(instance_fields);
         }
         Ok((local, owner.map(|(_, instance)| instance)))
@@ -384,7 +401,7 @@ pub(crate) unsafe fn control(
         Ok(fields) => fields,
         Err(error) => return write!(out, "{{\"accepted\":false,\"error\":{}}}", error as u32),
     };
-    out.write_str("{\"accepted\":true,\"parameters\":{")?;
+    write!(out, r#"{{"accepted":true,"revision":{revision},"parameters":{{"#)?;
     for (i, field) in global.iter().chain(priority.iter()).chain(local.iter().flatten()).enumerate() {
         if i != 0 {
             out.write_char(',')?;

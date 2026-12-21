@@ -387,6 +387,46 @@ static INSTALLED: AtomicPtr<(u64, OwnerPolicy)> = AtomicPtr::new(core::ptr::null
 static REQUESTED: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static REJECTED: AtomicU64 = AtomicU64::new(0);
+static ROLLED_BACK: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rolled_back() -> u64 {
+    ROLLED_BACK.load(Ordering::Acquire)
+}
+
+/// Consume only the next unissued ticket so a delayed conditional POST
+/// cannot arrive after recovery and publish an unjournalled replacement.
+pub(crate) fn cancel_next(next: u64) -> bool {
+    let (ticket, _, _, state) = install_status();
+    if state == "staged" || ticket.checked_add(1) != Some(next) { return false; }
+    REQUESTED.store(next, Ordering::Release);
+    ROLLED_BACK.store(next, Ordering::Release);
+    true
+}
+
+impl Live {
+    /// Only the serving owner may call this between passes. Cancel either
+    /// staging location, or restore the retained scheduler after activation.
+    pub(crate) fn rollback_owner(&mut self, expected: u64) -> bool {
+        let (ticket, _, _, state) = install_status();
+        if ticket != expected || expected == 0 { return false; }
+        match state {
+            "staged" => {
+                let next = INSTALLED.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                if !next.is_null() { drop(unsafe { Box::from_raw(next) }); }
+                // A newer upload may have superseded another untried object.
+                self.owner.cancel_trial();
+            }
+            "active" => {
+                let Some(previous) = self.owner.restore() else { return false };
+                self.schedule = None;
+                ACTIVE.store(previous, Ordering::Release);
+            }
+            _ => return false,
+        }
+        ROLLED_BACK.store(expected, Ordering::Release);
+        true
+    }
+}
 
 /// A pending control-port object has not yet been handed to the scheduler.
 pub(crate) fn install_waiting() -> bool {
@@ -416,7 +456,8 @@ pub(crate) fn install_status() -> (u64, u64, u64, &'static str) {
     let ticket = REQUESTED.load(Ordering::Acquire);
     let active = ACTIVE.load(Ordering::Acquire);
     let rejected = REJECTED.load(Ordering::Acquire);
-    let state = if ticket == active { "active" } else if ticket == rejected { "rejected" } else { "staged" };
+    let state = if ticket == active { "active" } else if ticket == rejected { "rejected" }
+        else if ticket == rolled_back() { "rolled_back" } else { "staged" };
     (ticket, active, rejected, state)
 }
 

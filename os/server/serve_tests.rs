@@ -556,13 +556,8 @@ fn partial_batch_retries_only_its_unadmitted_suffix_while_streaming() {
 
 #[test]
 fn a_posted_policy_object_attaches_to_the_instance_it_names() {
-    // The whole path a client takes: one registered Instance, its `.so`
-    // POSTed as the body, and the Instance's table afterwards. The body is
-    // the object the test builds, so this is also the proof that a policy
-    // reaches a running Instance through the control port with no rebuild.
+    // Send the real shared object through the NIC to the registered Instance.
     use crate::engine::owner::registry;
-    // The registry's pool wants RAM and its list wants exclusivity. The pool
-    // takes its range back out of the table before the memory is freed.
     let _pool = crate::platform::objects::HostPool::new(16 << 20);
     let header = crate::image::Envelope {
         key: 23, bytes: 1 << 20, layers: 8, hidden: 512, kv_heads: 2, vocab: 1000,
@@ -576,7 +571,7 @@ fn a_posted_policy_object_attaches_to_the_instance_it_names() {
     assert_eq!(before.pcie_num, -1, "the Image's own table before the object");
     let object = crate::engine::policy::loaded::tests::sample();
     let mut wire = std::format!(
-        "POST /modelos/control/policy-object/{id} HTTP/1.1\r\nContent-Length: {}\r\n\r\n", object.len()
+        "POST /modelos/control/policy-object/{id}/1 HTTP/1.1\r\nContent-Length: {}\r\n\r\n", object.len()
     ).into_bytes();
     wire.extend_from_slice(object);
     let mut p = Peer::new(4);
@@ -586,10 +581,7 @@ fn a_posted_policy_object_attaches_to_the_instance_it_names() {
     let mut out = std::vec![0u8; 4096];
     accept(&mut connections, 100);
     read(&mut connections, 101).unwrap();
-    assert_eq!(
-        connections[0].route,
-        crate::server::http::Route::PolicyObject { instance: id }
-    );
+    assert_eq!(connections[0].route, http::Route::PolicyObject { instance: id, expected: Some(1) });
     assert_eq!(connections[0].body, object.len());
     for now in 102..104 {
         p.pump();
@@ -598,18 +590,20 @@ fn a_posted_policy_object_attaches_to_the_instance_it_names() {
     }
     let text = std::string::String::from_utf8_lossy(&p.received(client)).into_owned();
     assert!(text.contains("\"accepted\":true,\"installed\":true"), "{text}");
-    // The object's table, at the attachment.
     let after = unsafe { registry::get(id).unwrap().policy_table() };
-    assert!(after.lru != 0);
-    assert_eq!(after.pcie_num, 3);
+    assert!(after.lru != 0 && after.pcie_num == 3);
+    let stale = control_body(&std::format!("POST /modelos/control/policy-object/{id}/1 HTTP/1.1"));
+    assert!(stale.contains(r#""accepted":false"#));
     let status = || control_body(&std::format!("GET /modelos/control/policy-object/{id} HTTP/1.1"));
-    assert!(text.contains(r#""update":2"#) && status().contains(r#""active":2"#), "{text}");
+    assert!(text.contains(r#""update":2"#) && status().contains(r#""active":2"#) && status().contains(r#""latest":2"#), "{text}");
     let rollback = |version| control_body(&std::format!("POST /modelos/control/policy-rollback/{id}/{version} HTTP/1.1"));
     assert!(rollback(1).contains(r#""accepted":false"#));
     assert!(rollback(2).contains(r#""accepted":true"#));
     assert!(status().contains(r#""rolled_back":2"#));
     assert_eq!(unsafe { registry::get(id).unwrap().policy_table() }, before);
     assert!(rollback(2).contains(r#""accepted":false"#));
+    assert!(control_body(&std::format!("POST /modelos/control/policy-cancel/{id}/3 HTTP/1.1")).contains(r#""rolled_back":3"#));
+    assert!(control_body(&std::format!("POST /modelos/control/policy-object/{id}/2 HTTP/1.1")).contains(r#""accepted":false"#) && status().contains(r#""latest":3"#));
     for ready in [false, true] {
         if ready { unsafe { registry::get(id).unwrap().complete_activation(); } }
         for (prompt, valid) in [(r#""hello""#, true), (r#"["hello"]"#, true), ("[]", false), (r#"["a","b"]"#, false), ("[1]", false), (r#"[""]"#, false), ("null", false)] {
@@ -873,27 +867,39 @@ fn owner_object_status_tracks_staging_activation_and_rejection() {
     use crate::engine::{owner::registry::tests, owner_loop, policy::loaded};
     let _pool = crate::platform::objects::HostPool::new(16 << 20);
     let mut live = owner_loop::Live::new(None);
-    let control = |method, bytes: &[u8]| -> serde_json::Value {
-        let line = std::format!("{method} /modelos/control/owner-object HTTP/1.1");
+    let control = |live: &mut owner_loop::Live, method, path: &str, bytes: &[u8]| -> serde_json::Value {
+        let route = http::route(std::format!("{method} /modelos/control/{path} HTTP/1.1").as_bytes());
         let mut json = Buffer { bytes: &mut [0; 512], used: 0 };
-        write_control(&mut json, &Connection { route: http::route(line.as_bytes()),
-            body: bytes.len(), input: bytes.to_vec(), ..Connection::EMPTY }, 1).unwrap();
+        write_live_control(&mut json, &Connection { route, body: bytes.len(), input: bytes.to_vec(), ..Connection::EMPTY }, 1, Some(live)).unwrap();
         serde_json::from_slice(&json.bytes[..json.used]).unwrap()
     };
-    let first = control("POST", loaded::DEFAULT);
+    let path = "owner-object";
+    let first = control(&mut live, "POST", path, loaded::DEFAULT);
+    let undo = std::format!("owner-rollback/{}", first["ticket"]);
     assert_eq!(first["state"], "staged");
-    assert_eq!(control("POST", loaded::tests::sample())["accepted"], false);
+    assert_eq!(control(&mut live, "POST", path, loaded::tests::sample())["accepted"], false);
     unsafe { owner_loop::pass_once(&mut live, 1).unwrap(); }
-    assert_eq!(control("GET", &[])["state"], "staged");
+    assert_eq!(control(&mut live, "GET", path, &[])["state"], "staged");
+    assert_eq!(control(&mut live, "POST", &undo, &[])["rolled_back"], first["ticket"]);
     let id = unsafe { tests::registered() };
+    let guarded = std::format!("owner-object/{}", first["ticket"]);
+    let next = control(&mut live, "POST", &guarded, loaded::DEFAULT);
+    assert_eq!(control(&mut live, "POST", &guarded, loaded::DEFAULT)["accepted"], false);
     unsafe { owner_loop::pass_once(&mut live, 2).unwrap(); }
-    assert_eq!(control("GET", &[])["active"], first["ticket"]);
+    let status = control(&mut live, "GET", path, &[]);
+    assert_eq!((&status["active"], &status["previous"]), (&next["ticket"], &first["active"]));
+    assert_eq!(control(&mut live, "POST", &undo, &[])["accepted"], false);
+    let undo = std::format!("owner-rollback/{}", next["ticket"]);
+    assert_eq!(control(&mut live, "POST", &undo, &[])["active"], first["active"]);
+    assert_eq!(control(&mut live, "POST", &undo, &[])["accepted"], false);
+    let late = next["ticket"].as_u64().unwrap();
+    assert_eq!(control(&mut live, "POST", &std::format!("owner-cancel/{}", late + 1), &[])["rolled_back"], late + 1);
+    assert_eq!(control(&mut live, "POST", &std::format!("owner-object/{late}"), loaded::DEFAULT)["accepted"], false);
     let bad = owner_loop::install(loaded::tests::forged_owner());
     unsafe { owner_loop::pass_once(&mut live, 3).unwrap(); }
-    let status = control("GET", &[]);
+    let status = control(&mut live, "GET", path, &[]);
     assert_eq!(status["state"], "rejected");
-    assert_eq!(status["ticket"], bad);
-    assert_eq!(status["active"], first["ticket"]);
+    assert_eq!((status["ticket"].as_u64(), &status["active"]), (Some(bad), &first["active"]));
     unsafe { tests::discard_unbound_fixture(id).unwrap(); }
 }
 

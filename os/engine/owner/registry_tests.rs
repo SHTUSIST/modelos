@@ -358,8 +358,8 @@ fn check_tuning_schema(globals: &serde_json::Value, params: &serde_json::Value) 
         // Request, construction, lifecycle, code upload and cache commands are one-shot actions.
         Generate(_) | OpenAi(_) | Copy { source: _, class: None, vram_share: _ } | GpuHandoff(_)
         | Lifecycle(Park | Activate | PrefixFlush | PrefixSpill | Load | Unload, _) | FlushCache
-        | Train(_) | CancelTraining(_) | PolicyObject { instance: _ } | OwnerObject
-        | PolicyRollback { instance: _, expected: _ } => None,
+        | Train(_) | CancelTraining(_) | PolicyObject { instance: _, expected: _ } | OwnerObject(_) | OwnerRollback(_) | OwnerCancel(_)
+        | PolicyRollback { instance: _, expected: _ } | PolicyCancel { instance: _, next: _ } => None,
         Tuning { instance: _, write: _ } => None, // Catalogued directly below.
         // Read-only routes and protocol replies carry no persistent setting.
         Models | Model | Preflight | Health | Ready | Metrics | NativeImages | ControlStats | LoadOperation(_)

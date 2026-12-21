@@ -47,11 +47,7 @@ pub(crate) fn sample() -> &'static [u8] {
 /// The table the sample writes with no input: LRU walk, share 3, no auto
 /// share, no KV observation and no state row.
 fn sample_table() -> crate::engine::policy::abi::Placement {
-    crate::engine::policy::abi::Placement {
-        lru: 1,
-        pcie_num: 3,
-        ..crate::engine::policy::abi::Placement::NONE
-    }
+    abi::Placement { lru: 1, pcie_num: 3, ..abi::Placement::NONE }
 }
 
 #[test]
@@ -318,23 +314,17 @@ fn owner_schedule_rejects_forged_inputs_and_preserves_the_last_good_state() {
     assert_eq!(owner.schedule([slower].into_iter(), 6).unwrap().0[0].kept, [900, 2]);
     let mut incompatible = OwnerPolicy::default();
     incompatible.schema = 0;
+    let mapping = owner.object.entry as usize;
     owner.stage(0, incompatible);
     assert_eq!(owner.schedule([slower].into_iter(), 7).unwrap().0[0].kept, [1600, 2]);
+    assert!(owner.restore().is_some() && owner.restore().is_none());
+    assert_eq!((owner.object.entry as usize, owner.last[0].kept), (mapping, [900, 2]));
 }
 
 #[test]
 fn a_body_that_is_not_a_policy_is_refused() {
-    for bytes in [
-        &b""[..],
-        &b"not an elf at all"[..],
-        &sample()[..sample().len() / 3],
-    ] {
-        assert_eq!(
-            Loaded::new(bytes).err(),
-            Some(crate::Error::Invalid),
-            "{} bytes",
-            bytes.len()
-        );
+    for bytes in [&b""[..], &b"not an elf at all"[..], &sample()[..sample().len() / 3]] {
+        assert_eq!(Loaded::new(bytes).err(), Some(crate::Error::Invalid), "{} bytes", bytes.len());
     }
 }
 

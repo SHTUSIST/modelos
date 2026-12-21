@@ -99,7 +99,7 @@ fn policy_class_and_control_routes_parse_their_operands() {
     }
     routes(&[("POST /modelos/control/policy/3/deadline HTTP/1.1", Route::Policy { instance: 3, policy: Policy::Deadline }),
         ("POST /modelos/control/policy/3/round-robin HTTP/1.1", Route::Policy { instance: 3, policy: Policy::RoundRobin }),
-        ("POST /modelos/control/policy-object/5 HTTP/1.1", Route::PolicyObject { instance: 5 })]);
+        ("POST /modelos/control/policy-object/5 HTTP/1.1", Route::PolicyObject { instance: 5, expected: None })]);
     unknown_controls(&["policy/3/fastest", "policy/0/deadline", "policy/3", "policy-object/0"]);
     routes(&[("POST /modelos/control/class/4/batch HTTP/1.1", Route::Class { instance: 4, class: Some(Class::Batch) }),
         ("GET /modelos/control/class/4 HTTP/1.1", Route::Class { instance: 4, class: None })]);

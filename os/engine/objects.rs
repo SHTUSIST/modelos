@@ -499,6 +499,14 @@ impl Updates {
             migrated: false, previous: 0, backup: None,
         }
     }
+    pub(crate) fn can_rollback(&self) -> bool { self.backup.is_some() }
+    /// Fence a guarded POST whose delivery is unknown. Never cancel live work.
+    pub(crate) fn cancel_next(&mut self, next: u64) -> Result<()> {
+        if self.queued != 0 || self.can_rollback() || self.latest.checked_add(1) != Some(next) { return Err(Error::State); }
+        self.latest = next;
+        self.rolled_back = next;
+        Ok(())
+    }
     fn issue(&mut self) -> Result<u64> {
         self.latest = self.latest.checked_add(1).ok_or(Error::Capacity)?;
         Ok(self.latest)
@@ -954,6 +962,12 @@ impl<'a> Instance<'a> {
     /// Restore the exact old mapping and placement once, at an idle boundary.
     /// Never replay stale KV destinations or roll back a later writer's update.
     pub(crate) fn rollback_policy(&mut self, expected: u64) -> Result<()> {
+        if expected != 0 && self.updates.queued == expected {
+            self.pending_policy = None;
+            self.updates.queued = 0;
+            self.updates.rolled_back = expected;
+            return Ok(());
+        }
         if self.step_in_flight() || self.pending_policy.is_some() || expected != self.updates.active {
             return Err(Error::State);
         }
