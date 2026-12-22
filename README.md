@@ -5,6 +5,10 @@
   Boot it on a GPU machine and it comes up serving models.
 </p>
 
+<p align="center">
+  <b>English</b> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 ---
 
 ModelOS is an operating system built for models, written in Rust. It has no
@@ -16,9 +20,12 @@ HTTP/SSE requests with tokenization, batching and GPU launch all on one core.
 
 Give it a GPU, on bare metal or in a KVM guest with the GPU passed through,
 and boot it. It is designed for OS-level RSI (recursive self-improvement).
+An agent (a program that changes the system on its own) can change settings
+and policies of the running OS through one HTTP API, and undo each change (in
+review: #269, #273).
 
 <p align="center">
-  <img src="docs/architecture.svg" alt="ModelOS architecture" width="860">
+  <img src="docs/architecture.svg" alt="ModelOS architecture: HTTP requests reach one owner core in ring 0, and Model Objects move between VRAM, RAM and NVMe. Every OS part is a Unit, and an agent changes Units through the Tuning API in a cycle of change, measure, and keep or undo." width="100%">
 </p>
 
 ## Highlights
@@ -107,6 +114,30 @@ for models:
   from disk to RAM to VRAM by DMA, so the memory a Linux stack spends on a
   CUDA context, a caching allocator and a page-cache copy of the weights goes
   to the model.
+- **Kernel modules → Units.** In an ordinary kernel, an agent cannot easily
+  tell which parts it may change, and one change can be spread over several
+  places. Following the plugin design of [DeepSeek Harness
+  (DSH)](https://github.com/deepseek-ai/deepseek-harness), each of the 16 OS
+  modules is a Unit that declares the Units it depends on and what can be
+  changed while it runs: settings, and for the scheduling and placement
+  policies also the code. The running system publishes this list over HTTP
+  (in review: #273).
+- **Per-subsystem knobs → one tuning API.** On Linux, disk, network and
+  scheduler settings each have their own interface (sysctl, sysfs, ethtool),
+  so a joint change takes several steps. In ModelOS one request such as
+  `disk.read_lanes=2&net.ingress=8&owner.pacing_divisor=4` changes disk,
+  network and scheduler together. Each of the 58 settings has a minimum and a
+  maximum, and one invalid value rejects the whole request. Disk, network and
+  Instance settings are on main (#265); scheduler and memory settings are in
+  review (#269).
+- **In-place edits → reversible changes.** A program that crashes halfway
+  through a change leaves an ordinary kernel half old and half new. The
+  ModelOS change controller, a program outside the kernel, writes the undo
+  steps to disk first, then applies the change, measures it on live traffic, and
+  keeps it or undoes it in reverse order. If the controller crashes in the
+  middle, it undoes the change when it is started again. In a host-side test,
+  116 trials at the limits of the settings each restored all 58 values (in
+  review: #273).
 
 ```text
   HTTP/SSE ─▶ polled NIC ─▶ TCP ─▶ HTTP ─▶ tokenizer ─▶ Request ─┐
@@ -119,6 +150,43 @@ for models:
 One OS-wide budget spans every model on the machine: each model holds an
 equal floor of VRAM and RAM, the rest is lent by demand, idle models park to
 RAM, and wakes follow the deadlines of the requests waiting for them.
+
+## Changing a running system
+
+The commands below try a new configuration on a live ModelOS server and return
+to the old one unless the result is clearly better. Run them from the
+repository root against an active Instance (a running model) that is receiving
+traffic.
+
+The scheduler setting in the second `curl` needs #269, and `eval.evolve`
+needs #269 and #273; both pull requests are under review.
+
+```sh
+export MODELOS_URL=http://127.0.0.1:8000  # address of the running server
+export BOOT_ID=boot-1  # any name you choose; use a new one after every boot
+curl "$MODELOS_URL/modelos/control/tuning/7"
+curl --data 'disk.read_lanes=2&net.ingress=8&owner.pacing_divisor=4' "$MODELOS_URL/modelos/control/tuning"
+python3 -m eval.evolve run --url "$MODELOS_URL" --instance 7 --journal "$HOME/modelos-trial-$BOOT_ID.json" --session "$BOOT_ID" --seconds 30 --cycles 4
+python3 -m eval.evolve rollback-all --url "$MODELOS_URL" --instance 7 --journal "$HOME/modelos-trial-$BOOT_ID.json" --session "$BOOT_ID"
+```
+
+- **The two `curl` lines:** the first lists every setting of Instance 7 with
+  its current value and range; the second changes three settings in one
+  request. This direct change is not in the journal, so `rollback-all` does not
+  undo it; to undo it, send the old values again.
+- **`run`:** four rounds, each measuring traffic for 30 seconds, making a
+  change, measuring for another 30 seconds, and keeping or undoing the change.
+- **`rollback-all`:** undoes every change that `run` kept, using the journal
+  file of undo records.
+
+The instance number (7 above) comes from `/modelos/control/stats`, and the
+session is any name you choose, renewed after every boot. Some effects cannot
+be undone: tokens already sent, DMA transfers already finished, and cache
+entries already evicted.
+
+Details are in the [server API](os/server/README.md#joint-runtime-tuning) and
+the eval guide section added by
+[#273](https://github.com/yunwei37/modelos/pull/273).
 
 ## Models
 
@@ -257,6 +325,12 @@ as in the steps above.
 - **Machines:** the numbers above run ModelOS as the operating system of a KVM
   guest that owns the RTX 5090 through VFIO; the image also carries a UEFI
   boot path for physical machines.
+- **Runtime changes.** On main: one API for disk, network and Instance
+  settings (#265). Under review: scheduler and memory settings (#269, #271),
+  Units and reversible trials (#273), and replacing the whole OS image while
+  it runs (#270, #272), with rollback to the old image (#270, draft). Image
+  replacement is tested in a KVM guest without a GPU; the guarded command still
+  refuses a guest with a passed-through GPU.
 - **Against llama.cpp on Qwen3-8B:** 1.19× its throughput at 16 concurrent
   requests (1,118 against 936 tokens a second); at one request llama.cpp is
   1.13× faster (98.5 against 87.0 tokens a second) and streams its first token
