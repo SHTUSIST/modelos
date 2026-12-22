@@ -107,7 +107,9 @@ The [KVM test](../../tests/warm/README.md) exercises NVMe and virtio.
 
 For a snapshot-capable guest, keep the guest process, private monitor,
 overlays and backing files alive. Provide space for guest RAM and disk
-changes. Isolate clients and drain external traffic before starting a
+changes. Wait at least one second after power-on before the first
+checkpoint, because KVM drops a restored clock value below one second.
+Isolate clients and drain external traffic before starting a
 trial. Restoring QEMU cannot withdraw packets or rewind a remote peer.
 State lost before the checkpoint, including older evictions, cannot be
 reconstructed. A QEMU process or host failure is outside this protocol.
