@@ -16,7 +16,7 @@ ModelOS 是一个专门为模型设计的操作系统，用 Rust 编写。它没
 给它一块 GPU，可以是物理机，也可以是把 GPU 直通进去的 KVM 虚拟机，然后启动即可。它的设计目标是操作系统层面的 RSI（recursive self-improvement，递归自我改进）。agent（一个能自行修改系统的程序）可以通过一个 HTTP API 修改正在运行的操作系统的设置和策略，并且每一次修改都能撤销（审核中：#269、#273）。
 
 <p align="center">
-  <img src="docs/architecture.svg" alt="ModelOS 架构：HTTP 请求到达 ring 0 中的一个 owner core，模型 Object 在 VRAM、RAM 和 NVMe 之间移动。每个操作系统组成部分都是一个 Unit，agent 通过统一调参接口修改 Unit，循环执行修改、测量、保留或撤销。" width="100%">
+  <img src="docs/architecture.svg" alt="ModelOS 架构：HTTP 请求到达 ring 0 中的一个 owner core。启动时，ModelOS 不依赖 Linux 和 CUDA，而是重放一份记录下来的 NVIDIA 驱动启动步骤来启动 GPU。模型 Object 在 VRAM、RAM 和 NVMe 之间移动。每个操作系统组成部分都是一个 Unit，agent 通过统一调参接口修改 Unit，循环执行修改、测量、保留或撤销。" width="100%">
 </p>
 
 ## 亮点

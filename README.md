@@ -25,7 +25,7 @@ and policies of the running OS through one HTTP API, and undo each change (in
 review: #269, #273).
 
 <p align="center">
-  <img src="docs/architecture.svg" alt="ModelOS architecture: HTTP requests reach one owner core in ring 0, and Model Objects move between VRAM, RAM and NVMe. Every OS part is a Unit, and an agent changes Units through the Tuning API in a cycle of change, measure, and keep or undo." width="100%">
+  <img src="docs/architecture.svg" alt="ModelOS architecture: HTTP requests reach one owner core in ring 0. At start, ModelOS boots the GPU without Linux or CUDA by replaying a recording of the NVIDIA driver's boot steps. Model Objects move between VRAM, RAM and NVMe. Every OS part is a Unit, and an agent changes Units through the Tuning API in a cycle of change, measure, and keep or undo." width="100%">
 </p>
 
 ## Highlights
