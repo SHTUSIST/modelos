@@ -24,7 +24,7 @@ fn fault_dma_stopped(io: &mut impl Registers) -> Result<bool> {
     Ok(io.read32(FAULT_STATUS)? & 1 << 30 == 0)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     Disable,
     Drain,
     Configure,
@@ -42,7 +42,7 @@ pub enum Progress {
 pub struct FaultBuffer<'a> {
     ring: DmaRing<'a>,
     address: u64,
-    stage: Stage,
+    pub(super) stage: Stage,
 }
 impl<'a> FaultBuffer<'a> {
     /// # Safety

@@ -117,7 +117,7 @@ never starts. The old image keeps serving, and neither method is used.
 While an update is pending, a guest that resets or triple faults is paused
 instead of ending QEMU. The launcher records a fatal line in the serial log in
 `guest-fault.json` with `update_pending`, and leaves the machine to the update
-command. After recovery, output of the failed image no longer counts. Once an
+command, which undoes the update. After recovery, output of the failed image no longer counts. Once an
 update is accepted, committed or rolled back, a crash or a fatal line ends the
 launcher and QEMU as before, and a retained checkpoint goes with it.
 

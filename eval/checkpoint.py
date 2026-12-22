@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from eval import replace
+from eval.process import GUEST_FATAL_MARKERS
 
 
 def unsupported(command):
@@ -140,7 +141,8 @@ class Recovery:
         if not self.serves(current['generation']):
             raise RuntimeError('guest is not serving the receipt generation')
         tag = None if current.get('refusal') or blocked(self.call) else secrets.token_hex(16)
-        record = dict(current, undo=dict(tag=tag, previous=current, phase='pending'))
+        printed = Path(current['log']).stat().st_size
+        record = dict(current, undo=dict(tag=tag, previous=current, phase='pending', log_start=printed))
         store(self.path, record)
         try:
             if tag:
@@ -151,7 +153,16 @@ class Recovery:
             self.call('cont')
         return record
 
+    def fault(self, record):
+        """Find a fatal line since the update began. The launcher leaves it to this command."""
+        with open(record['log'], 'rb') as log:
+            log.seek(record['undo']['log_start'])
+            printed = log.read()
+        return next((m for m in GUEST_FATAL_MARKERS if m.encode() in printed), None)
+
     def accept(self, record, **changes):
+        if marker := self.fault(record):
+            raise RuntimeError(f'candidate reported {marker}')
         retained = dict(record, **changes, undo=dict(record['undo'], phase='retained'))
         store(self.path, retained)
         self.keep(False)

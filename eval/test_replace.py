@@ -386,6 +386,14 @@ class WarmTransfer(unittest.TestCase):
                         fault()
                 finally:
                     watch.close()
+            # A fault held for the update command fails the update.
+            log.write_text('serving\n')
+            checkpoint.store(receipt, pending)
+            fault()
+            update = dict(pending, undo=dict(pending['undo'], log_start=8))
+            with self.assertRaisesRegex(RuntimeError, 'ROLE_EXCEPTION'):
+                checkpoint.Recovery(None, receipt, None, 1).accept(update, generation=1)
+            self.assertEqual(json.loads(receipt.read_text()), pending)
 
     def test_status_names_the_recovery_method(self):
         from eval import replace

@@ -272,7 +272,8 @@ def main():
             try:
                 start = time.monotonic()
                 publish(buf, data, args.generation, reuse)
-                row = wait(buf, args.generation + 1, args.timeout, point.running)
+                row = wait(buf, args.generation + 1, args.timeout,
+                           lambda: point.running() and not point.fault(record))
                 if row['ticks_per_second'] != frequency:
                     raise RuntimeError(f"clock mismatch after warm entry: {row}")
                 result = dict(row, application='warm-reuse' if reuse else 'warm-reload',

@@ -13,7 +13,7 @@ use crate::{
     gpu::{
         access,
         fault::Fault,
-        fault_buffer::{FaultBuffer, Progress},
+        fault_buffer::{FaultBuffer, Progress, Stage},
         page_tables::{bar::{self, PendingWindow}, Hardware, PageTables},
     },
     memory::{CoherentRam, Error, MemoryRegion, Range, Result, Tier},
@@ -70,9 +70,9 @@ impl Events {
             counts: Counts::default(), reported: false,
         })
     }
-    /// Serving works without the counter ring, a transfer to another image does not.
+    /// Serving works without a ring the device refused, a transfer to another image does not.
     pub(super) fn can_stop(&self) -> bool {
-        self.mapping.is_none() && self.faults.is_some() && self.counters.is_some()
+        self.faults.as_ref().is_some_and(|ring| ring.stage == Stage::Live) && self.counters.is_some()
     }
     /// Quiesce both writers. A partially programmed ring has no drain
     /// proof, so a failed setup must keep every mapping through cold reset.
@@ -190,5 +190,7 @@ fn an_image_transfer_needs_both_event_rings() {
     assert!(!events.can_stop(), "a refused counter ring serves but cannot prove it stopped");
     let registers = access::Offsets { get: 0, put: 0, index_mask: 1, error_mask: 0 };
     events.counters = Some(unsafe { access::Buffer::inherit(words(), 0, registers) });
+    assert!(!events.can_stop(), "a fault ring the device refused has no drain proof");
+    events.faults.as_mut().unwrap().stage = Stage::Live;
     assert!(events.can_stop());
 }
