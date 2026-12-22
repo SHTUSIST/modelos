@@ -338,17 +338,14 @@ impl Replacement {
                 }
                 if !owner.restore_done || !crate::net::stack::serving() { return; }
                 let expected = (&*owner.images.system_ptr).catalogue().model_count();
-                let mut ready = 0;
-                for (info, _, instance) in super::owner::registry::entries() {
-                    if info.copy { continue; }
-                    let Some(instance) = instance else {
+                match Owner::models_ready(expected) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(_) => {
                         self.window.failed();
                         return;
-                    };
-                    if instance.state() != crate::InstanceState::Ready { return; }
-                    ready += 1;
+                    }
                 }
-                if expected == 0 || ready != expected { return; }
                 let (hits, misses) = crate::image::activation::retention::stats();
                 self.window.ready(handoff::incoming().map_or(0, |r| r.generation()), hits, misses);
                 self.advertised = true;
@@ -356,7 +353,10 @@ impl Replacement {
             self.image = self.window.poll();
             if self.image.is_some() {
                 *state = Handoff::Draining;
-                self.deadline = now.saturating_add(30_000_000_000);
+                let movable = owner.images.warm_owners().is_some_and(|(_, space)| space.can_retire());
+                if !movable { crate::log::note(b"ROLE_WARM refused, GPU event rings incomplete", &[]); }
+                // Refuse on the next pass, before the drain and any device stop.
+                self.deadline = if movable { now.saturating_add(30_000_000_000) } else { now };
             }
             return;
         }
@@ -388,6 +388,18 @@ impl Replacement {
 }
 
 impl Owner {
+    /// Whether every model of the catalogue takes requests. One that parked
+    /// to make room for another during boot wakes for its next request.
+    pub(crate) unsafe fn models_ready(expected: u32) -> crate::Result<bool> {
+        use super::objects::InstanceState::{Ready, Retained};
+        let mut ready = 0;
+        for (_, _, instance) in super::owner::registry::entries().filter(|entry| !entry.0.copy) {
+            if !matches!(instance.ok_or(crate::Error::State)?.state(), Ready | Retained) { return Ok(false); }
+            ready += 1;
+        }
+        Ok(expected != 0 && ready == expected)
+    }
+
     unsafe fn instances_quiet() -> bool {
         use super::objects::InstanceState::{Ready, Drained, Retired, Retained};
         !super::owner::registry::entries().any(|(_, _, instance)| instance.is_some_and(|i| {

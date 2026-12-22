@@ -5,6 +5,7 @@ The archive stage is explicit: it never publishes a boot-qualified receipt.
 No model tensors, dimensions or Programs are compiled into this runtime.
 """
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import time
 import tomllib
 from tools.paths import build_locks, paths
 from eval.result import source_identity
-from eval.live import artifact_write, dirty_paths, writer
+from eval.live import artifact_write, dirty_paths, warm_link, writer
 from eval.build import metadata, reusable, state
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -361,15 +362,8 @@ def main():
             print(f"{time.time():.6f} build phase: kernel link", flush=True)
             subprocess.run(["make","-C",str(linux),"O="+str(build),"LLVM=1","olddefconfig"],env=env,check=True)
             target = "vmlinux" if a.warm else "bzImage"
-            if a.warm:
-                # A cold job may inspect vmlinux beside build-done.json. Keep
-                # the sole relinked ELF under its warm name, even on failure.
-                (build/"vmlinux").unlink(missing_ok=True)
-            try:
+            with warm_link(build) if a.warm else nullcontext():
                 subprocess.run(["make","-C",str(linux),"O="+str(build),"LLVM=1","-j4",target],env=env,check=True)
-            finally:
-                if a.warm and (build/"vmlinux").exists():
-                    (build/"vmlinux").replace(build/"warm.elf")
             if a.warm:
                 elf = build/"warm.elf"
                 check_entry(elf)

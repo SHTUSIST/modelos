@@ -143,9 +143,15 @@ mod image_stage {
         assert_eq!(instance.image().bounds().max_batch, 2);
         assert_eq!(instance.policy, crate::Policy::Deadline);
         assert_eq!(instance.state(), InstanceState::Activating);
+        let ready = |models| crate::engine::boot::Owner::models_ready(models).unwrap();
+        assert!(!ready(1));
         if activate {
             instance.complete_activation();
             assert_eq!(instance.state(), InstanceState::Ready);
+            assert!(ready(1) && !ready(2) && !ready(0));
+            instance.state = InstanceState::Retained;
+            assert!(ready(1), "a model parked during boot wakes for its next request");
+            instance.state = InstanceState::Ready;
         }
         instance.quiesce().unwrap();
         instance.retire().unwrap();

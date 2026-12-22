@@ -175,6 +175,13 @@ requests disk reads. `warm-reuse` allows the guest to reuse weights only
 after matching their sources and physical extents. The final check also
 covers the currently running revision and the attached disk identities.
 The warm build links the sole replacement ELF without rewriting disks.
+Changes under `tools/arch` need a cold build, because that encoder writes
+records into the model disks. A changed record layout in `os` or `models`
+alone is not detected. Rebuild cold for it.
+
+A cold `./modelos build`, also with `--runtime-only`, waits for running guests
+of the same build directory before it compiles. New jobs that use this
+directory wait until it ends. A warm build does neither.
 
 The host and candidate are trusted. A private 128 MiB ivshmem window
 carries one ELF at a time. Only its owner may publish. No HTTP route takes
@@ -203,14 +210,20 @@ there was no usable trace or no earlier reset to establish coverage.
 Neither result alone establishes physical GPU continuity.
 
 The old image validates and stages all segments before it stops taking
-requests. It finishes buffered work and waits for replies and GPU work to
+requests. Staging needs one free block below 4 GiB as large as the memory span
+of the candidate, and the update is refused without it. The image also refuses
+when its GPU event rings are incomplete, with `ROLE_WARM refused` in the
+serial log. It finishes buffered work and waits for replies and GPU work to
 drain. A refusal before sealing releases the staged image and keeps the
 old service. After sealing, the owner stops the emulated NIC and disks,
 detaches runtime GPU mappings, stops the other cores and enters the new
 image. After sealing, only the host can undo the update. Never overwrite a
-timed-out command. The new owner publishes readiness after the network
-and all boot Instances are ready. Clients reconnect. TCP sessions, KV,
-loaded policies and live tuning changes do not migrate.
+timed-out command. The new owner publishes readiness after the network is
+ready and every boot Instance is ready, or parked to make room for another.
+Clients reconnect. A request sent during the drain can be acknowledged by TCP
+and never answered, so clients need a timeout and must send it again. TCP
+sessions, KV, loaded policies, live tuning changes and parameters changed by
+training do not migrate. The new image reads the original weights from disk.
 
 The [KVM test](../../tests/warm/README.md) covers CPU and emulated device
 transitions. Physical GPU takeover, firmware continuity and equivalent

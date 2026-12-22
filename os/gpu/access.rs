@@ -296,12 +296,7 @@ mod tests {
         unsafe {
             let mut words = [[0u32; 8]; 2];
             words[0] = [1 | (2 << 10), 1, 0x200000, 0, 3, 5, 7, 1 << 31];
-            let config = Offsets {
-                get: 0x10,
-                put: 0x14,
-                index_mask: 3,
-                error_mask: 0xc0000000,
-            };
+            let config = Offsets { get: 0x10, put: 0x14, index_mask: 3, error_mask: 0xc0000000 };
             let mut buffer = Buffer::inherit(&mut words, 0, config);
             let mut port = Port::default();
             port.failed = true;
@@ -336,12 +331,7 @@ mod tests {
                 0xb83110 => Ok(self.size),
                 0xb83118 => Ok(self.put),
                 NOTIFY_INFO => Ok(if self.drained { 2 } else { 0 }),
-                0xb83108 => Ok(self
-                    .writes
-                    .iter()
-                    .rev()
-                    .find(|w| w.0 == at)
-                    .map_or(0, |w| w.1)),
+                0xb83108 => Ok(self.writes.iter().rev().find(|w| w.0 == at).map_or(0, |w| w.1)),
                 _ => Err(Error::Invalid),
             }
         }

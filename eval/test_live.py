@@ -11,12 +11,35 @@ class ColdChanges(unittest.TestCase):
         for path in ("os/gpu/device/warm.rs", "os/image/activation/retention.rs",
                      "os/platform/handoff.rs", "os/platform/replace.rs", "os/gpu/bootstrap.rs",
                      "kernel/modelos.config", "os/gpu/page_tables/mmu.rs", "os/gpu/device.rs",
-                     "os/boot/Kbuild", "kernel/role/idle.patch", "os/pci.rs", "os/gpu/access.rs"):
+                     "os/boot/Kbuild", "kernel/role/idle.patch", "os/pci.rs", "os/gpu/access.rs",
+                     "tools/arch/recipe.rs"):
             self.assertEqual(cold_reasons([path]), [path])
         self.assertEqual(len(cold_reasons([], flags_changed=True, disks_changed=True)), 2)
 
 
 class WarmWriter(unittest.TestCase):
+    def test_a_warm_link_keeps_the_cold_vmlinux(self):
+        from pathlib import Path
+        import tempfile
+        from eval.live import warm_link
+        with tempfile.TemporaryDirectory() as root:
+            build = Path(root)
+            elf, warm = build / "vmlinux", build / "warm.elf"
+            elf.write_text("cold")
+            with warm_link(build):
+                self.assertFalse(elf.exists())
+                elf.write_text("new")
+            self.assertEqual((elf.read_text(), warm.read_text()), ("cold", "new"))
+            with self.assertRaises(RuntimeError), warm_link(build):
+                raise RuntimeError("link failed")
+            self.assertEqual(elf.read_text(), "cold")
+            # A build killed during its link left only the saved copy and a partial file.
+            elf.replace(build / "vmlinux.cold")
+            elf.write_text("partial")
+            with warm_link(build):
+                elf.write_text("newer")
+            self.assertEqual((elf.read_text(), warm.read_text()), ("cold", "newer"))
+
     def test_serving_admits_one_warm_writer_and_keeps_disk_readers(self):
         from pathlib import Path
         import fcntl

@@ -70,6 +70,10 @@ impl Events {
             counts: Counts::default(), reported: false,
         })
     }
+    /// Serving works without the counter ring, a transfer to another image does not.
+    pub(super) fn can_stop(&self) -> bool {
+        self.mapping.is_none() && self.faults.is_some() && self.counters.is_some()
+    }
     /// Quiesce both writers. A partially programmed ring has no drain
     /// proof, so a failed setup must keep every mapping through cold reset.
     pub(super) fn stop(&mut self, port: &mut impl Registers) -> Result<bool> {
@@ -169,4 +173,22 @@ impl Events {
         }
         Ok(self.counts)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_image_transfer_needs_both_event_rings() {
+    let _pool = objects::HostPool::new(4 << 20);
+    let rings = unsafe { MemoryRegion::allocate(crate::memory::Kind::Program, 4096, 4096) }.unwrap();
+    let words = || alloc::vec![[0u32; 8]; 2].leak();
+    let root = crate::memory::Location { tier: Tier::Ram, address: 0 };
+    let mut events = Events {
+        rings, tables: PageTables::new(root, Range { address: 0, bytes: 1 << 21 }), mapping: None,
+        saved: Default::default(), faults: Some(unsafe { FaultBuffer::bind(words(), 0) }), counters: None,
+        counts: Counts::default(), reported: false,
+    };
+    assert!(!events.can_stop(), "a refused counter ring serves but cannot prove it stopped");
+    let registers = access::Offsets { get: 0, put: 0, index_mask: 1, error_mask: 0 };
+    events.counters = Some(unsafe { access::Buffer::inherit(words(), 0, registers) });
+    assert!(events.can_stop());
 }

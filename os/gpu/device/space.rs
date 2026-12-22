@@ -784,6 +784,10 @@ impl<'a> Space<'a> {
         s.retire_fence = Some(hw.invalidate(root)?);
         Ok(false)
     }
+    /// Whether retire can prove that both event rings stopped.
+    pub(crate) unsafe fn can_retire(&self) -> bool {
+        (*self.state).events.as_ref().is_none_or(super::events::Events::can_stop)
+    }
     /// The owner has stopped mapping work and holds every Space alias.
     pub(crate) unsafe fn handoff_idle(&mut self) -> bool {
         let state = &mut *self.state;

@@ -20,6 +20,8 @@ COLD = (
     "os/platform/update.rs", "os/image/activation/retention.rs", "os/image/boot_memory.rs", "os/platform/entry.rs",
     "os/platform/processor.rs", "kernels/capture/", "tools/build.py", ".cargo/",
     "rust-toolchain.toml",
+    # A warm build cannot rewrite the Image records this encoder produces.
+    "tools/arch/",
 )
 
 
@@ -52,7 +54,30 @@ def writer(build, warm):
                 # A failed or interrupted build must leave no selectable ELF.
                 for name in ("warm-build.json", "warm-runtime.json", "warm.elf"):
                     (build / name).unlink(missing_ok=True)
+                if not warm:
+                    # This build links its own vmlinux.
+                    (build / "vmlinux.cold").unlink(missing_ok=True)
             yield
+
+
+@contextmanager
+def warm_link(build):
+    """Move a new vmlinux to warm.elf and put the cold one back, also on failure.
+
+    A reused cold build does not link again, and its boot job reads vmlinux.
+    """
+    elf, cold = build / "vmlinux", build / "vmlinux.cold"
+    # A saved copy means an earlier warm build was killed during its link.
+    if elf.exists() and not cold.exists():
+        elf.replace(cold)
+    elf.unlink(missing_ok=True)
+    try:
+        yield
+    finally:
+        if elf.exists():
+            elf.replace(build / "warm.elf")
+        if cold.exists():
+            cold.replace(elf)
 
 
 @contextmanager

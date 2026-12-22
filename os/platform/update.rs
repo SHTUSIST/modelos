@@ -40,7 +40,7 @@ impl Update {
         Some(Self { base, reuse: false })
     }
 
-    /// Advertise the successor after all boot Instances can serve.
+    /// Advertise the successor after all boot Instances are ready or parked.
     /// # Safety
     /// Serialized owner only, once per image.
     pub unsafe fn ready(&mut self, generation: u64, hits: u64, misses: u64) {

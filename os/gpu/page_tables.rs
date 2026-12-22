@@ -713,23 +713,13 @@ extern crate std;
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    #[derive(Default)]
     struct Device {
         words: BTreeMap<(u32, u64), u64>,
         ready: bool,
         fail: Option<usize>,
         writes: usize,
         busy: bool,
-    }
-    impl Device {
-        fn new() -> Self {
-            Self {
-                words: BTreeMap::new(),
-                ready: false,
-                fail: None,
-                writes: 0,
-                busy: false,
-            }
-        }
     }
     impl Hardware for Device {
         type Fence = u64;
@@ -748,11 +738,7 @@ mod tests {
             Ok(())
         }
         fn invalidate(&mut self, _: Location) -> Result<u64, Error> {
-            if self.busy {
-                Err(Error::Busy)
-            } else {
-                Ok(7)
-            }
+            if self.busy { Err(Error::Busy) } else { Ok(7) }
         }
         fn replay(&mut self, _: Location) -> Result<u64, Error> {
             Ok(9)
@@ -766,7 +752,7 @@ mod tests {
         m.add_range(Tier::Vram, Range { address: 0x100000, bytes: 0x100000 }).unwrap();
         let managed = Range { address: 0x4000000, bytes: 0x800000 };
         let pt = PageTables::new(at(Tier::Vram, 0x80000), managed);
-        (m, pt, Device::new(), unsafe { Quiescent::after_work_fence() })
+        (m, pt, Device::default(), unsafe { Quiescent::after_work_fence() })
     }
     fn large_word(hw: &Device, root: u64, va: u64) -> (u64, u64) {
         let mut table = root;
@@ -812,7 +798,7 @@ mod tests {
         }
         let va = 0x4000000000;
         let mut pt = PageTables::<16>::new(at(Tier::Vram, 0x80000), Range { address: va, bytes: 256 << 20 });
-        let mut hw = Device::new();
+        let mut hw = Device::default();
         hw.ready = true;
         let q = unsafe { Quiescent::after_work_fence() };
         let body = if cfg!(feature = "no-large-pages") { 40 << 20 } else { 6 << 20 };
