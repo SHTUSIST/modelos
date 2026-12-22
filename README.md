@@ -328,9 +328,11 @@ as in the steps above.
 - **Runtime changes.** On main: one API for disk, network and Instance
   settings (#265). Under review: scheduler and memory settings (#269, #271),
   Units and reversible trials (#273), and replacing the whole OS image while
-  it runs (#270, #272), with rollback to the old image (#270, draft). Image
-  replacement is tested in a KVM guest without a GPU; the guarded command still
-  refuses a guest with a passed-through GPU.
+  it runs (#270, #272), with rollback to the old image (#270). Image
+  replacement is also allowed on a guest with a passed-through GPU; if a
+  replacement fails there, the machine restarts into the installed image,
+  because QEMU cannot save the GPU's state. Image replacement is tested in a KVM
+  guest without a GPU and has not been run on a physical GPU.
 - **Against llama.cpp on Qwen3-8B:** 1.19× its throughput at 16 concurrent
   requests (1,118 against 936 tokens a second); at one request llama.cpp is
   1.13× faster (98.5 against 87.0 tokens a second) and streams its first token
