@@ -657,13 +657,12 @@ class Guest:
                 if isinstance(self.nvme, str):
                     raise ValueError("warm replacement requires emulated system NVMe")
                 from eval.checkpoint import provision, unsupported
-                monitor, refusal = None, unsupported(self.command)
+                refusal = unsupported(self.command)
                 if not refusal:
                     self.warm_overlays = provision(self.command, self.run_dir)
-                    self.warm_monitor = tempfile.TemporaryDirectory(prefix="modelos-warm-")
-                    monitor = Path(self.warm_monitor.name) / "control"
-                    self.command += ["-qmp", f"unix:{monitor},server=on,wait=off"]
-                self.command += attach(self.run_dir / "warm.bin", checkpoint=monitor is not None)
+                self.warm_monitor = tempfile.TemporaryDirectory(prefix="modelos-warm-")
+                monitor = Path(self.warm_monitor.name) / "control"
+                self.command += ["-qmp", f"unix:{monitor},server=on,wait=off", *attach(self.run_dir / "warm.bin")]
                 if self.gpu:
                     from eval.replace import trace_args
                     self.command += trace_args(self.run_dir / "warm.trace")
@@ -723,7 +722,8 @@ class Guest:
                 if refusal:
                     self.record["warm_checkpoint"] = "unavailable: " + refusal
                 session(self.run_dir / "warm.bin", json.loads((paths["build"] / "build-done.json").read_text()),
-                        [self.disk, self.firmware_disk, *self.data_disks], monitor, refusal)
+                        [self.disk, self.firmware_disk, *self.data_disks], monitor,
+                        self.run_dir / "eval-boot.log", refusal)
             cpus = self.qmp("query-cpus-fast")
             if len(cpus) != self.vcpus:
                 raise SetupError("QEMU did not create the required vCPU count")
@@ -775,7 +775,8 @@ class Guest:
                 for number in (signal.SIGINT, signal.SIGTERM):
                     self.signal_handlers[number] = signal.getsignal(number)
                     signal.signal(number, interrupted)
-            self.fault_watch = GuestFaultWatch(self.run_dir / "eval-boot.log").start()
+            self.fault_watch = GuestFaultWatch(self.run_dir / "eval-boot.log",
+                self.run_dir / "warm.json" if "warm_device" in self.record else None).start()
             return self
         except BaseException as e:
             self.record["error"] = repr(e)

@@ -85,34 +85,58 @@ across retries. After CPU and device work drains, each AP acknowledges
 leaving the dispatch loop before the BSP sends INIT. A failed rendezvous
 requires a cold restart.
 
-### Checkpoint coverage
+### Undoing an update
 
-The host refuses to publish an ELF without a rollback checkpoint. At boot
-the launcher asks the running QEMU which devices it cannot save. If there
-are any, the guest still boots and exposes status. The update command prints
-the reason and publishes nothing.
+The launcher offers updates to every guest with an emulated NVMe System disk,
+also with a passed-through GPU. At boot it asks the running QEMU which
+devices it cannot save. The answer selects how a failed update is undone.
+The status output reports `recovery` and, for a restart, the reason in
+`checkpoint_refusal`.
 
-| Device | Checkpoint |
+| Guest | Recovery |
 | --- | --- |
-| Emulated NVMe System disk, one namespace from the controller's own `drive=` | Accepted when QEMU can save it. Tested with 11.2.0. QEMU 10.2.1 is refused |
-| Emulated NVMe with a separate `nvme-ns` or no `drive=` | Refused. Saving a controller without its own drive crashes QEMU 11.2.0 |
-| Emulated NVMe with a feature QEMU cannot save, such as a controller memory buffer | Refused by QEMU |
-| GPU or NVMe drive passed through with VFIO | Refused with every QEMU version |
+| Emulated NVMe System disk, one namespace from the controller's own `drive=` | Checkpoint when QEMU can save it. Tested with 11.2.0. QEMU 10.2.1 cannot, so the guest restarts |
+| Emulated NVMe with a separate `nvme-ns` or no `drive=` | Restart. Saving a controller without its own drive crashes QEMU 11.2.0 |
+| Emulated NVMe with a feature QEMU cannot save, such as a controller memory buffer | Restart |
+| GPU passed through with VFIO | Restart with every QEMU version |
 
-The GPU serving topology passes its GPU through with VFIO, so the update
-command still refuses it. Physical device state requires a device-specific
-save and restore backend. The launcher takes `qemu-system-x86_64` and
+A **checkpoint** saves the whole machine before the update and returns to that
+point. The previous image continues with its RAM, device state and disks.
+
+A **restart** resets the machine and boots the installed cold image from its
+disks. Guest RAM, GPU memory, KV state, loaded policies and every update since
+the cold boot are lost. A passed-through GPU is reset as in any cold boot. The
+receipt then names the cold build at generation 0, as after a new launch, and
+the guest accepts updates again. A writable cache disk keeps what the failed
+image wrote. A cold boot does not read it, because the index of that disk
+exists only in RAM.
+
+A candidate that the running image refuses, or that it cannot drain for,
+never starts. The old image keeps serving, and neither method is used.
+
+While an update is pending, a guest that resets or triple faults is paused
+instead of ending QEMU. The launcher records a fatal line in the serial log in
+`guest-fault.json` with `update_pending`, and leaves the machine to the update
+command. After recovery, output of the failed image no longer counts. Once an
+update is accepted, committed or rolled back, a crash or a fatal line ends the
+launcher and QEMU as before, and a retained checkpoint goes with it.
+
+If the update command dies, the machine stays in that state until `--rollback`.
+`tools/watchdog.py` does not know about updates. The guest does not answer
+during a jump or a restart, so a configured `--restart-command` can run then.
+Do not set one while updating. Stopping `serve.py` also ends a pending update.
+
+Checkpoints need space for guest RAM and disk changes. Wait at least one
+second after power-on before the first one, because KVM drops a restored
+clock value below one second. The launcher takes `qemu-system-x86_64` and
 `qemu-img` from `PATH`. To use another build, put its directory first.
-The [KVM test](../../tests/warm/README.md) exercises NVMe and virtio.
 
-For a snapshot-capable guest, keep the guest process, private monitor,
-overlays and backing files alive. Provide space for guest RAM and disk
-changes. Wait at least one second after power-on before the first
-checkpoint, because KVM drops a restored clock value below one second.
-Isolate clients and drain external traffic before starting a
-trial. Restoring QEMU cannot withdraw packets or rewind a remote peer.
-State lost before the checkpoint, including older evictions, cannot be
-reconstructed. A QEMU process or host failure is outside this protocol.
+For both methods keep the guest process, private monitor and disk files.
+Isolate clients and drain external traffic before starting a trial. Neither
+method can withdraw packets or rewind a remote peer. State lost before the
+update, including older evictions, cannot be reconstructed. A QEMU process or
+host failure is outside this protocol. The [KVM test](../../tests/warm/README.md)
+runs both methods. No physical GPU has been restarted this way.
 
 ### Inspecting a serving boot
 
@@ -133,8 +157,7 @@ the captured GPU identity or the GPU lock. The original boot capture
 must still match the card.
 
 Use the evidence directory printed by the server. Inspect the boot and
-prepare the candidate in a second shell. The final command requires a
-checkpoint-capable guest.
+prepare the candidate in a second shell.
 
 ```sh
 device="$evidence/guest/warm.bin"
@@ -159,8 +182,8 @@ executable images. The optional probe submits the same greedy request
 before and after the jump. Its result reports both token sequences,
 mismatch count, first differing index, weight hits and misses, and elapsed
 time from publication to readiness and to the first returned token.
-A timeout, probe failure, incomplete budget or output mismatch triggers
-rollback. The optional probe does not validate unobserved requests. Add
+A crash, timeout, probe failure, incomplete budget or output mismatch
+triggers rollback. The optional probe does not validate unobserved requests. Add
 `--cold-corpus "$corpus"` to reuse the first 128-ID text and single
 output token of the cold test. Otherwise the prompt requests 32 tokens.
 Compare both IDs and text against the independent cold receipt.
@@ -173,7 +196,8 @@ The serial log records GSP TX, RX and next sequence at claim and after
 successful schedule and cache-flush replies.
 
 For GPU runs QEMU logs its VFIO reset paths to `warm.trace`. The host
-reports the matching lines since publication in `vfio_reset_events`.
+reports the matching lines since publication in `vfio_reset_events`. A
+restart adds its own lines, which the next update does not count.
 An empty array means no additional traced calls. A null value means
 there was no usable trace or no earlier reset to establish coverage.
 Neither result alone establishes physical GPU continuity.
@@ -183,7 +207,7 @@ requests. It finishes buffered work and waits for replies and GPU work to
 drain. A refusal before sealing releases the staged image and keeps the
 old service. After sealing, the owner stops the emulated NIC and disks,
 detaches runtime GPU mappings, stops the other cores and enters the new
-image. After sealing, only the host can restore the checkpoint. Never overwrite a
+image. After sealing, only the host can undo the update. Never overwrite a
 timed-out command. The new owner publishes readiness after the network
 and all boot Instances are ready. Clients reconnect. TCP sessions, KV,
 loaded policies and live tuning changes do not migrate.
@@ -192,22 +216,26 @@ The [KVM test](../../tests/warm/README.md) covers CPU and emulated device
 transitions. Physical GPU takeover, firmware continuity and equivalent
 inference still require a device run.
 
-### Keep or restore a whole image
+### Keep or undo an accepted update
 
-The controller pauses the vCPUs, saves RAM, device state and writable
-qcow2 overlays, then persists a pending receipt before it releases the
-candidate. A successful update retains one predecessor. A second update
-requires an explicit decision. Use the reported `receipt_generation` even
-if a controller died after the jump and the live generation differs.
+With a checkpoint, the controller pauses the vCPUs and saves RAM, device
+state and writable qcow2 overlays before it releases the candidate. With both
+methods it first stores a pending receipt. A successful update can still be
+undone once. A second update requires an explicit decision. Use the reported
+`receipt_generation` even if a controller died after the jump and the live
+generation differs.
 
 ```sh
 python3 -m eval.replace "$device"
 python3 -m eval.replace "$device" --generation "$receipt_generation" --rollback
 ```
 
-Use `--commit` instead of `--rollback` to discard the previous image once
-the retained candidate passes evaluation. A preparing or pending update
-only accepts rollback. If commit was interrupted, repeat commit. A load
-error leaves the VM stopped for investigation. Do not reuse an old receipt
-on another boot. Roll back controller-side trials separately before a
-whole-image update and start a fresh control session after switching.
+Use `--commit` instead of `--rollback` to discard that choice once the
+candidate passes evaluation. A pending update only accepts rollback. If
+commit or rollback was interrupted, repeat it. `--timeout` also limits the
+wait for a restarted guest, so it must cover a cold boot with all models. If
+it expires, the machine keeps booting and the receipt stays pending. Repeat
+`--rollback` with a longer timeout. It continues to wait without another reset.
+A snapshot load error leaves the VM stopped for investigation. Do not reuse an
+old receipt on another boot. Roll back controller-side trials separately before
+a whole-image update and start a fresh control session after switching.

@@ -1,6 +1,7 @@
 """Own and reap client subtrees before a guest reservation is released."""
 
 from contextlib import contextmanager
+import json
 import os
 import ctypes
 import signal
@@ -87,9 +88,13 @@ class GuestFaultWatch:
 
     The main thread owns the signal handler and all teardown. The observer
     only tails new log bytes, records the fault, and notifies that owner.
+
+    `receipt` is the image update state. A fault during an update waits for
+    its outcome. Output before `log_start` came from an image since removed.
     """
-    def __init__(self, path):
+    def __init__(self, path, receipt=None):
         self.path = Path(path)
+        self.receipt = receipt
         self.stop = threading.Event()
         self.error = None
         self.thread = None
@@ -108,21 +113,32 @@ class GuestFaultWatch:
         from eval.result import save
         try:
             with self.path.open("rb") as source:
-                pending = b""
+                pending, held = b"", None
                 while not self.stop.is_set():
                     chunk = source.read(65536)
                     if not chunk:
                         self.stop.wait(0.1)
-                        continue
+                        if held is None:
+                            continue
                     pending += chunk
+                    if self.receipt:
+                        update = json.loads(self.receipt.read_text())
+                        pending = pending[max(0, update["log_start"] - source.tell() + len(pending)):]
                     text = pending.decode(errors="replace")
                     marker = next((m for m in GUEST_FATAL_MARKERS if m in text), None)
                     if marker:
                         at = text.index(marker)
                         line = text[text.rfind("\n", 0, at)+1:].split("\n", 1)[0][-3000:]
-                        self.error = dict(error=f"Guest fatal marker {marker}: {line}",
-                                          marker=marker, log=str(self.path), offset=source.tell())
-                        break
+                        fault = dict(error=f"Guest fatal marker {marker}: {line}",
+                                     marker=marker, log=str(self.path), offset=source.tell())
+                        if not self.receipt or update.get("undo", {}).get("phase") != "pending":
+                            self.error = fault
+                            break
+                        if held is None:
+                            held = fault
+                            save(self.path.parent / "guest-fault.json", dict(fault, update_pending=True))
+                        continue
+                    held = None
                     pending = pending[-4096:]
         except Exception as error:
             self.error = dict(error=f"Guest log monitor failed for {self.path}: {error}", log=str(self.path))

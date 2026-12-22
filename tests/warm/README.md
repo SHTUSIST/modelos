@@ -48,24 +48,24 @@ Before each jump the guest stops those devices and disables bus mastering.
 In the default mode the NIC has no peer. This exercises queue setup and shutdown without TCP
 traffic, a model, the serving loop or a physical GPU.
 
-### Exercise whole-image rollback
+### Exercise crashes and rollback
 
 ```sh
-python3 tests/warm/run.py --checkpoint --head "$ROLE/head.S" --linker "$ROLE/vmlinux.lds.S"
+python3 tests/warm/run.py --rollback --head "$ROLE/head.S" --linker "$ROLE/vmlinux.lds.S"
 ```
 
-This run requires qemu-img and a QEMU that can save an emulated NVMe
-controller. It passes with 11.2.0. QEMU 10.2.1 stops the run before the first
-publication with the reason. To select another build, put its directory first
-in `PATH`. GPUs and NVMe drives passed through with VFIO stay refused.
+This run requires qemu-img. It undoes updates with a checkpoint if QEMU can
+save the emulated NVMe controller, and with a restart otherwise. QEMU 11.2.0
+takes checkpoints. QEMU 10.2.1 cannot save the controller, so the same command
+restarts the guest. The last output line names the method. To select another
+build, put its directory first in `PATH`.
 
 The guest keeps the read-only NVMe disk of the default mode and adds a
 writable virtio cache on a private qcow2 overlay. Two independently linked images alternate between one 4096-byte write
 and two 2048-byte writes, with four and eight TCP slots respectively.
-The host connects through a loopback-only QEMU user network. Every boot
-and both restored predecessors must serve their own generation byte on a
-fresh TCP connection. No model is loaded. Before every jump the host saves
-the VM through QMP. Each generation reads its own
+The host connects through a loopback-only QEMU user network. Every entered
+image and every restored predecessor must serve its own generation byte on a
+fresh TCP connection. No model is loaded. Each generation reads its own
 4096-byte block through NVMe, writes it to the same cache block and flushes
 it. Until the next image arrives it keeps one more NVMe read outstanding.
 The disk is limited to 100 reads per second, so most snapshots catch that
@@ -73,15 +73,27 @@ read inside the device. The departing owner takes the completion, checks RAM,
 then reads the cache block and its NVMe block again through its existing
 queues and verifies every byte.
 
-The first publisher exits with code 61 after posting its ELF. The rollback CLI
-reads the pending receipt after the successor has overwritten
-the cache. It restores generation zero. The host also rolls back a
-retained generation two to generation one. In both cases the resumed
-predecessor must pass its RAM and device checks before retry. The run
-requires 22 successful checks for 20 advances and two retries. It also
-requires exactly 23 NVMe controller starts, one for each entered image. A
-restored predecessor that started its controller again would add one.
+Before the twenty updates the host undoes three candidates and offers one
+malformed ELF:
+
+- The first loads an empty interrupt table and traps, which triple faults.
+  Its publisher exits with code 61 right after posting it. QEMU must stay
+  alive for the rollback command.
+- The second works and overwrites the cache. Its publisher dies as well.
+- The third halts with interrupts off. Its publisher times out and rolls back.
+- The malformed ELF is refused. The old image must keep running without a
+  restore or a restart.
+
+The host also accepts generation two and then rolls it back. A checkpoint
+returns to generation one, a restart to generation zero. After a restart the
+receipt must equal the one of a new launch, and the guest must pass its device
+checks again before it takes the remaining updates. The run counts the images
+that left and the images that reported. Each departure must have passed the
+data check. Each report must match exactly one NVMe controller start, so a
+restored predecessor that started its controller again would fail the run.
+
 The first snapshot waits 1.5 seconds, because KVM drops a restored clock
 value below one second and the guest then sees time run backwards. Host time
-includes checkpoints, recovery and retries through the last report.
-Guest time can rewind on restoration. Neither clock measures inference.
+includes crashes, recovery and retries through the last report. Guest time
+starts at the last cold boot or can rewind on restoration. Neither clock
+measures inference.

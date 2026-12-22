@@ -17,7 +17,7 @@ MAGIC = b'MOSWARM1'
 OFFLINE, READY, SUBMITTED, DRAINING, TRANSFERRING, FAILED, REJECTED = range(7)
 
 
-def attach(path, checkpoint=False):
+def attach(path):
     """Create a fresh, host-private QEMU shared device, never reuse stale commands."""
     path = Path(path).absolute()
     if ',' in str(path):
@@ -26,7 +26,7 @@ def attach(path, checkpoint=False):
         file.truncate(SIZE)
         file.write(MAGIC)
     return ['-object', f'memory-backend-file,id=warm-os,size={SIZE},share=on,mem-path={path}',
-            '-device', 'ivshmem-plain,memdev=warm-os' + (',master=on' if checkpoint else '')]
+            '-device', 'ivshmem-plain,memdev=warm-os,master=on']
 
 
 @contextlib.contextmanager
@@ -106,16 +106,16 @@ def publish(buf, image, generation, reuse):
     buf[8] = SUBMITTED
 
 
-def wait(buf, expected, timeout):
+def wait(buf, expected, timeout, running=lambda: True):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         row = status(buf)
         if row['state'] == READY and row['generation'] == expected:
             return row
-        if row['state'] in (FAILED, REJECTED):
+        if row['state'] in (FAILED, REJECTED) or not running():
             raise RuntimeError(f"replacement refused or stopped: {row}")
         time.sleep(.01)
-    raise TimeoutError(f"replacement has not reached Ready, do not overwrite: {status(buf)}")
+    raise TimeoutError(f"guest is not Ready after {timeout} seconds: {status(buf)}")
 
 
 def disk_identity(path):
@@ -144,16 +144,15 @@ def checked_image(receipt, cold, candidate, disks):
     return image
 
 
-def session(device, cold, disks, monitor=None, refusal=None):
+def session(device, cold, disks, monitor, log, refusal=None):
     """Store immutable input identities beside the private device."""
     rows = [disk_identity(d) for d in disks if d is not None]
     if not rows or any(row.get('missing') for row in rows) or not cold.get('pass_'):
         raise ValueError('a cold build and its immutable disks are required')
-    state = dict(cold=cold['repo'], running=cold['repo'], generation=0, disks=rows, reuse_weights=True)
+    state = dict(cold=cold['repo'], running=cold['repo'], generation=0, disks=rows, reuse_weights=True,
+                 monitor=str(monitor), log=str(log), log_start=0)
     if refusal:
         state['refusal'] = refusal
-    elif monitor:
-        state['monitor'] = str(monitor)
     with device.with_suffix('.json').open('x') as stream:
         json.dump(state, stream)
 
@@ -214,11 +213,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('device', type=Path)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument('--rollback', action='store_true', help='restore the retained or interrupted image')
+    action.add_argument('--rollback', action='store_true',
+                        help='restore the previous image, or restart the cold image if QEMU cannot save this guest')
     action.add_argument('--commit', action='store_true', help='release the retained predecessor')
     action.add_argument('--candidate', help='full commit in the warm build receipt')
     parser.add_argument('--generation', type=int)
-    parser.add_argument('--timeout', type=float, default=60)
+    parser.add_argument('--timeout', type=float, default=60,
+                        help='seconds to wait for Ready, a restart needs the cold boot time')
     parser.add_argument('--probe-url', help='compare greedy /generate token IDs across the replacement')
     prompts = parser.add_mutually_exclusive_group()
     prompts.add_argument('--cold-corpus', type=Path, help='same JSONL corpus as the cold 128/1 run')
@@ -231,21 +232,18 @@ def main():
         path = args.device.with_suffix('.json')
         current = json.loads(path.read_text())
         if not (args.candidate or args.rollback or args.commit):
-            print(json.dumps(dict(status(buf), checkpoint=current.get('undo', {}).get('phase'),
-                                  checkpoint_available=bool(current.get('monitor')),
+            print(json.dumps(dict(status(buf), update=current.get('undo', {}).get('phase'),
+                                  recovery='restart' if current.get('refusal') else 'checkpoint',
                                   checkpoint_refusal=current.get('refusal'),
                                   receipt_generation=current['generation'])))
             return
         if current['generation'] != args.generation:
             parser.error('provide the current receipt --generation')
-        if not current.get('monitor'):
-            parser.error(current.get('refusal') or 'no checkpoint monitor for this boot')
         if args.rollback or args.commit:
             if 'undo' not in current:
                 parser.error('no retained or pending update')
             with checkpoint.monitor(current['monitor'], args.device, args.timeout) as call:
-                point = checkpoint.Checkpoint(call, path, lambda: status(buf))
-                point.finish(current, args.rollback)
+                checkpoint.Recovery(call, path, buf, args.timeout).finish(current, args.rollback)
                 print(json.dumps(status(buf)))
             return
         if 'undo' in current:
@@ -269,12 +267,12 @@ def main():
         trace = args.device.with_suffix('.trace')
         sample = reset_sample(trace)
         with checkpoint.monitor(current['monitor'], args.device, args.timeout) as call:
-            point = checkpoint.Checkpoint(call, path, lambda: status(buf))
+            point = checkpoint.Recovery(call, path, buf, args.timeout)
             record = point.begin(current)
             try:
                 start = time.monotonic()
                 publish(buf, data, args.generation, reuse)
-                row = wait(buf, args.generation + 1, args.timeout)
+                row = wait(buf, args.generation + 1, args.timeout, point.running)
                 if row['ticks_per_second'] != frequency:
                     raise RuntimeError(f"clock mismatch after warm entry: {row}")
                 result = dict(row, application='warm-reuse' if reuse else 'warm-reload',

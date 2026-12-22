@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""One retained whole-machine undo point for a private, migratable QEMU guest."""
+"""Undo one image publication from a snapshot, or by restarting the cold image."""
 from contextlib import contextmanager
 import json
 import os
@@ -7,11 +7,15 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
+import time
+
+from eval import replace
 
 
 def unsupported(command):
-    """Name a device refused before boot. blocked() asks the running QEMU about the rest."""
+    """Name a device that rules out a snapshot. blocked() asks the running QEMU about the rest."""
     for arg in command:
         driver, *options = arg.split(',')
         if driver.startswith('vfio-'):
@@ -68,11 +72,6 @@ def store(path, record):
             Path(f.name).unlink(missing_ok=True)
 
 
-def validate(row, generation):
-    if row['state'] != 1 or row['generation'] != generation:
-        raise RuntimeError('checkpoint generation or readiness mismatch')
-
-
 @contextmanager
 def monitor(endpoint, device, timeout):
     with socket.socket(socket.AF_UNIX) as sock:
@@ -108,68 +107,125 @@ def blocked(call):
     return 'QEMU cannot save this guest: ' + '; '.join(reasons) if reasons else None
 
 
-class Checkpoint:
-    """The mailbox lock serializes the snapshot, control receipt and image."""
-    def __init__(self, call, path, status):
-        self.call, self.path, self.status = call, path, status
+class Recovery:
+    """The mailbox lock serializes the machine state, control receipt and image."""
+    def __init__(self, call, path, buf, timeout):
+        self.call, self.path, self.buf, self.timeout = call, path, buf, timeout
 
-    def command(self, operation, tag):
+    def snapshot(self, operation, tag):
         if len(tag) != 32 or any(c not in '0123456789abcdef' for c in tag):
             raise ValueError('invalid snapshot name')
         message = self.call('human-monitor-command', **{'command-line': f'{operation} {tag}'})
         if message.strip():
             raise RuntimeError(message)
 
+    def running(self):
+        return self.call('query-status')['running']
+
+    def holds(self, generation):
+        """A refused image leaves its predecessor in service."""
+        row = replace.status(self.buf)
+        return row['state'] in (replace.READY, replace.REJECTED) and row['generation'] == generation
+
+    def serves(self, generation):
+        return self.holds(generation) and self.running()
+
+    def keep(self, pending):
+        """Pause a crashed guest while an update is pending. -no-reboot ends QEMU."""
+        self.call('set-action', reboot='shutdown', shutdown='pause' if pending else 'poweroff')
+
     def begin(self, current):
         if 'undo' in current:
             raise RuntimeError('commit or roll back the previous change first')
-        if reasons := blocked(self.call):
-            raise RuntimeError(reasons)
-        if not self.call('query-status')['running']:
-            raise RuntimeError('guest is not running')
-        validate(self.status(), current['generation'])
-        tag = secrets.token_hex(16)
-        record = dict(current, undo=dict(tag=tag, previous=current, phase='preparing'))
+        if not self.serves(current['generation']):
+            raise RuntimeError('guest is not serving the receipt generation')
+        tag = None if current.get('refusal') or blocked(self.call) else secrets.token_hex(16)
+        record = dict(current, undo=dict(tag=tag, previous=current, phase='pending'))
         store(self.path, record)
         try:
-            self.call('stop')
-            validate(self.status(), current['generation'])
-            self.command('savevm', tag)
-            record['undo']['phase'] = 'pending'
-            store(self.path, record)
+            if tag:
+                self.call('stop')
+                self.snapshot('savevm', tag)
+            self.keep(True)
         finally:
             self.call('cont')
         return record
 
     def accept(self, record, **changes):
-        validate(self.status(), record['generation'] + 1)
-        store(self.path, dict(record, **changes, undo=dict(record['undo'], phase='retained')))
+        retained = dict(record, **changes, undo=dict(record['undo'], phase='retained'))
+        store(self.path, retained)
+        self.keep(False)
+        # A guest that crashed before this point is paused. Undo it.
+        if not self.serves(record['generation'] + 1):
+            raise RuntimeError('candidate stopped serving before it was accepted')
 
     def finish(self, record, rollback):
         undo = record['undo']
+        settled = dict(undo['previous'], log_start=record['log_start'])
         if rollback:
             if undo['phase'] == 'committing':
                 raise RuntimeError('commit already started')
-            if undo['phase'] == 'preparing':
-                # Publication requires a durable pending receipt. The controller
-                # may have stopped the guest before savevm completed.
-                validate(self.status(), record['generation'])
-                if not self.call('query-status')['running']:
-                    self.call('cont')
-                store(self.path, undo['previous'])
-                return
-            self.call('stop')
-            # Never resume a partial load or release its only recovery point.
-            self.command('loadvm', undo['tag'])
-            previous = undo['previous']
-            validate(self.status(), previous['generation'])
-            self.call('cont')
-            store(self.path, previous)
+            # The controller may have stopped the guest and died before publication.
+            if self.holds(settled['generation']) and self.call('query-status')['status'] == 'paused':
+                self.call('cont')
+            if not self.serves(settled['generation']):
+                settled = self.recover(record)
+            self.keep(False)
+            store(self.path, settled)
+            self.release(undo)
         else:
             if undo['phase'] not in ('retained', 'committing'):
                 raise RuntimeError('cannot commit an unverified image')
-            validate(self.status(), record['generation'])
+            self.keep(False)
+            if not self.serves(record['generation']):
+                raise RuntimeError('guest is not serving the receipt generation')
             store(self.path, dict(record, undo=dict(undo, phase='committing')))
-        self.command('delvm', undo['tag'])
-        if not rollback:
+            self.release(undo)
             store(self.path, {k: v for k, v in record.items() if k != 'undo'})
+
+    def release(self, undo):
+        if undo['tag']:
+            self.snapshot('delvm', undo['tag'])
+
+    def reset(self):
+        """Even a snapshot cannot resume a crashed guest before a reset."""
+        # Firmware may reset again during a restart. Let it.
+        self.call('set-action', reboot='reset')
+        if self.call('query-status')['status'] == 'prelaunch':
+            return
+        self.call('system_reset')
+        end = time.monotonic() + self.timeout
+        while self.call('query-status')['status'] != 'prelaunch':
+            if time.monotonic() > end:
+                raise TimeoutError('QEMU did not reset the guest')
+            time.sleep(.01)
+
+    def recover(self, record):
+        """Return the receipt of the image that serves afterwards. May be repeated."""
+        undo = dict(record['undo'], phase='pending')
+        tag, previous = undo['tag'], undo['previous']
+        row = replace.status(self.buf)
+        # Only an earlier, interrupted restart leaves the mailbox like this.
+        restarted = (not tag and row['generation'] == 0
+                     and row['state'] in (replace.OFFLINE, replace.READY) and self.running())
+        if not restarted:
+            self.keep(True)
+            self.call('stop')
+            # Faults printed so far belong to the image being removed.
+            record = dict(record, undo=undo, log_start=Path(record['log']).stat().st_size)
+            store(self.path, record)
+            self.reset()
+            if tag:
+                # Never resume a partial load or release its only recovery point.
+                self.snapshot('loadvm', tag)
+                self.keep(True)
+            else:
+                print('Restarting the cold image. Guest RAM and GPU memory are lost.', file=sys.stderr)
+                self.buf[8:replace.HEADER] = bytes(replace.HEADER - 8)
+            self.call('cont')
+        if not tag:
+            replace.wait(self.buf, 0, self.timeout, self.running)
+            previous = dict(previous, running=previous['cold'], generation=0, reuse_weights=True)
+        elif not self.serves(previous['generation']):
+            raise RuntimeError('snapshot does not serve the receipt generation')
+        return dict(previous, log_start=record['log_start'])
