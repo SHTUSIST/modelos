@@ -87,12 +87,23 @@ requires a cold restart.
 
 ### Checkpoint coverage
 
-The host refuses to publish an ELF without a rollback checkpoint. This
-changes the earlier draft. The current serving topology uses NVMe and
-VFIO. It can boot and expose status, but the update command refuses this
-topology. QEMU 10.2.1 rejected savevm on the emulated NVMe controller.
-Physical GPU state requires a device-specific save and restore backend.
-For a working virtio-only exercise see the [KVM test](../../tests/warm/README.md).
+The host refuses to publish an ELF without a rollback checkpoint. At boot
+the launcher asks the running QEMU which devices it cannot save. If there
+are any, the guest still boots and exposes status. The update command prints
+the reason and publishes nothing.
+
+| Device | Checkpoint |
+| --- | --- |
+| Emulated NVMe System disk, one namespace from the controller's own `drive=` | Accepted when QEMU can save it. Tested with 11.2.0. QEMU 10.2.1 is refused |
+| Emulated NVMe with a separate `nvme-ns` or no `drive=` | Refused. Saving a controller without its own drive crashes QEMU 11.2.0 |
+| Emulated NVMe with a feature QEMU cannot save, such as a controller memory buffer | Refused by QEMU |
+| GPU or NVMe drive passed through with VFIO | Refused with every QEMU version |
+
+The GPU serving topology passes its GPU through with VFIO, so the update
+command still refuses it. Physical device state requires a device-specific
+save and restore backend. The launcher takes `qemu-system-x86_64` and
+`qemu-img` from `PATH`. To use another build, put its directory first.
+The [KVM test](../../tests/warm/README.md) exercises NVMe and virtio.
 
 For a snapshot-capable guest, keep the guest process, private monitor,
 overlays and backing files alive. Provide space for guest RAM and disk

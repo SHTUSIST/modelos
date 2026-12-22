@@ -3,6 +3,7 @@
 from pathlib import Path
 import mmap
 import os
+import shutil
 import struct
 import tempfile
 import unittest
@@ -166,8 +167,45 @@ class WarmTransfer(unittest.TestCase):
             self.assertIn('format=qcow2', cmd[1])
             self.assertEqual(cmd[3], 'if=none,id=model,format=raw,readonly=on,file=model.raw')
             self.assertTrue(overlays[drive].exists())
-            with self.assertRaises(ValueError):
-                provision(['-device', 'vfio-pci,host=0000:00:00.0'], root)
+            (root / 'warm-0.qcow2').unlink()
+            cmd[1] = f'if=none,id=cache,format=raw,file={drive}'
+            self.assertTrue(provision([*cmd, '-device', 'nvme,drive=model,serial=system'], root))
+            for device in ('vfio-pci,host=0000:00:00.0', 'nvme,serial=empty', 'nvme-ns,drive=model'):
+                with self.assertRaises(ValueError):
+                    provision(['-device', device], root)
+
+    @unittest.skipUnless(shutil.which('qemu-system-x86_64'), 'requires QEMU')
+    def test_running_qemu_refuses_unsaved_device_before_checkpoint(self):
+        from eval import checkpoint, replace
+        import json
+        import subprocess
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device, control, disk = root / 'warm', root / 'control', root / 'disk'
+            disk.write_bytes(bytes(1 << 20))
+            command = ['qemu-system-x86_64', '-nodefaults', '-display', 'none',
+                       *replace.attach(device, checkpoint=True),
+                       '-drive', f'if=none,id=system,format=raw,file={disk}',
+                       # Older versions save no controller. Newer ones refuse this feature.
+                       '-device', 'nvme,drive=system,serial=test,cmb_size_mb=1',
+                       '-qmp', f'unix:{control},server=on,wait=off']
+            checkpoint.provision(command, root)
+            current = dict(generation=0)
+            checkpoint.store(root / 'receipt', current)
+            with replace.channel(device) as buf, subprocess.Popen(command) as guest:
+                try:
+                    buf[8] = replace.READY
+                    end = time.monotonic() + 10
+                    while not control.exists() and time.monotonic() < end:
+                        time.sleep(.01)
+                    with checkpoint.monitor(control, device, 10) as call:
+                        point = checkpoint.Checkpoint(call, root / 'receipt', lambda: replace.status(buf))
+                        with self.assertRaisesRegex(RuntimeError, 'QEMU cannot save this guest: .*(nvme|CMB)'):
+                            point.begin(current)
+                    self.assertEqual(json.loads((root / 'receipt').read_text()), current)
+                finally:
+                    guest.kill()
 
     def test_checkpoint_gate_rejects_undurable_or_foreign_state(self):
         from eval.checkpoint import validate
@@ -184,12 +222,16 @@ class WarmTransfer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             device = Path(tmp) / 'warm.bin'
             replace.attach(device)
-            device.with_suffix('.json').write_text(json.dumps({'generation': 0}))
             with replace.channel(device) as buf:
                 buf[8] = replace.READY
-            run = subprocess.run([sys.executable, '-m', 'eval.replace', device,
-                                  '--generation', '0', '--candidate', 'next'], capture_output=True)
-            self.assertIn(b'no checkpoint monitor', run.stderr)
+            disk = Path(tmp) / 'disk'
+            disk.touch()
+            for refusal in (None, 'old QEMU'):
+                device.with_suffix('.json').unlink(missing_ok=True)
+                replace.session(device, dict(pass_=True, repo='base'), [disk], refusal and 'control', refusal)
+                run = subprocess.run([sys.executable, '-m', 'eval.replace', device,
+                                      '--generation', '0', '--candidate', 'next'], capture_output=True)
+                self.assertIn((refusal or 'no checkpoint monitor').encode(), run.stderr)
             with replace.channel(device) as buf:
                 self.assertEqual(replace.status(buf)['state'], replace.READY)
                 self.assertEqual(buf[4096:4104], bytes(8))

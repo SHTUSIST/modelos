@@ -656,17 +656,13 @@ class Guest:
                 from eval.replace import attach, session
                 if isinstance(self.nvme, str):
                     raise ValueError("warm replacement requires emulated system NVMe")
-                from eval.checkpoint import provision
-                monitor = None
-                if any(arg.startswith(("vfio-", "nvme,")) for arg in self.command):
-                    self.record["warm_checkpoint"] = "unavailable: non-migratable device"
-                else:
+                from eval.checkpoint import provision, unsupported
+                monitor, refusal = None, unsupported(self.command)
+                if not refusal:
                     self.warm_overlays = provision(self.command, self.run_dir)
                     self.warm_monitor = tempfile.TemporaryDirectory(prefix="modelos-warm-")
                     monitor = Path(self.warm_monitor.name) / "control"
                     self.command += ["-qmp", f"unix:{monitor},server=on,wait=off"]
-                session(self.run_dir / "warm.bin", json.loads((paths["build"] / "build-done.json").read_text()),
-                        [self.disk, self.firmware_disk, *self.data_disks], monitor)
                 self.command += attach(self.run_dir / "warm.bin", checkpoint=monitor is not None)
                 if self.gpu:
                     from eval.replace import trace_args
@@ -721,6 +717,13 @@ class Guest:
             # QMP greets early, but capabilities wait until immutable loader payloads
             # have been read. This is startup only; the guest has not executed yet.
             self.qmp_socket.settimeout(10)
+            if "warm_device" in self.record:
+                from eval.checkpoint import blocked
+                refusal = refusal or blocked(self.qmp)
+                if refusal:
+                    self.record["warm_checkpoint"] = "unavailable: " + refusal
+                session(self.run_dir / "warm.bin", json.loads((paths["build"] / "build-done.json").read_text()),
+                        [self.disk, self.firmware_disk, *self.data_disks], monitor, refusal)
             cpus = self.qmp("query-cpus-fast")
             if len(cpus) != self.vcpus:
                 raise SetupError("QEMU did not create the required vCPU count")

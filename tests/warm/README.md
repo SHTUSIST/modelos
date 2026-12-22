@@ -54,22 +54,34 @@ traffic, a model, the serving loop or a physical GPU.
 python3 tests/warm/run.py --checkpoint --head "$ROLE/head.S" --linker "$ROLE/vmlinux.lds.S"
 ```
 
-This run requires qemu-img. It replaces the non-migratable NVMe fixture
-with a writable virtio cache on a private qcow2 overlay. Two independently linked images alternate between one 4096-byte write
+This run requires qemu-img and a QEMU that can save an emulated NVMe
+controller. It passes with 11.2.0. QEMU 10.2.1 stops the run before the first
+publication with the reason. To select another build, put its directory first
+in `PATH`. GPUs and NVMe drives passed through with VFIO stay refused.
+
+The guest keeps the read-only NVMe disk of the default mode and adds a
+writable virtio cache on a private qcow2 overlay. Two independently linked images alternate between one 4096-byte write
 and two 2048-byte writes, with four and eight TCP slots respectively.
 The host connects through a loopback-only QEMU user network. Every boot
 and both restored predecessors must serve their own generation byte on a
 fresh TCP connection. No model is loaded. Before every jump the host saves
-the VM through QMP. Each generation writes a distinct
-4096-byte pattern to the same cache block and flushes it. The departing
-owner checks RAM, clears the buffer, reads the flushed block through its
-existing queue, verifies every byte and clears the buffer again.
+the VM through QMP. Each generation reads its own
+4096-byte block through NVMe, writes it to the same cache block and flushes
+it. Until the next image arrives it keeps one more NVMe read outstanding.
+The disk is limited to 100 reads per second, so most snapshots catch that
+read inside the device. The departing owner takes the completion, checks RAM,
+then reads the cache block and its NVMe block again through its existing
+queues and verifies every byte.
 
 The first publisher exits with code 61 after posting its ELF. The rollback CLI
 reads the pending receipt after the successor has overwritten
 the cache. It restores generation zero. The host also rolls back a
 retained generation two to generation one. In both cases the resumed
 predecessor must pass its RAM and device checks before retry. The run
-requires 22 successful checks for 20 advances and two retries. Host time
+requires 22 successful checks for 20 advances and two retries. It also
+requires exactly 23 NVMe controller starts, one for each entered image. A
+restored predecessor that started its controller again would add one.
+The first snapshot waits 1.5 seconds, because KVM drops a restored clock
+value below one second and the guest then sees time run backwards. Host time
 includes checkpoints, recovery and retries through the last report.
 Guest time can rewind on restoration. Neither clock measures inference.

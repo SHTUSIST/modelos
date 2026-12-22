@@ -144,13 +144,15 @@ def checked_image(receipt, cold, candidate, disks):
     return image
 
 
-def session(device, cold, disks, monitor=None):
+def session(device, cold, disks, monitor=None, refusal=None):
     """Store immutable input identities beside the private device."""
     rows = [disk_identity(d) for d in disks if d is not None]
     if not rows or any(row.get('missing') for row in rows) or not cold.get('pass_'):
         raise ValueError('a cold build and its immutable disks are required')
     state = dict(cold=cold['repo'], running=cold['repo'], generation=0, disks=rows, reuse_weights=True)
-    if monitor:
+    if refusal:
+        state['refusal'] = refusal
+    elif monitor:
         state['monitor'] = str(monitor)
     with device.with_suffix('.json').open('x') as stream:
         json.dump(state, stream)
@@ -231,12 +233,13 @@ def main():
         if not (args.candidate or args.rollback or args.commit):
             print(json.dumps(dict(status(buf), checkpoint=current.get('undo', {}).get('phase'),
                                   checkpoint_available=bool(current.get('monitor')),
+                                  checkpoint_refusal=current.get('refusal'),
                                   receipt_generation=current['generation'])))
             return
         if current['generation'] != args.generation:
             parser.error('provide the current receipt --generation')
         if not current.get('monitor'):
-            parser.error('no checkpoint monitor for this boot')
+            parser.error(current.get('refusal') or 'no checkpoint monitor for this boot')
         if args.rollback or args.commit:
             if 'undo' not in current:
                 parser.error('no retained or pending update')

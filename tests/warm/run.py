@@ -82,15 +82,13 @@ def run_guest(directory, cpus, protect=False):
                "-smp", str(cpus), "-nodefaults", "-no-reboot", "-display", "none",
                "-kernel", "start", *replace.attach(device, checkpoint=protect), *replace.trace_args(directory / "warm.trace"), "-device", "loader,file=guest.elf",
                "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-debugcon", "stdio",
-               "-drive", "if=none,id=system,file=system.raw,format=raw",
+               "-drive", "if=none,id=system,file=system.raw,format=raw,readonly=on,throttling.iops-read=100",
                "-device", "nvme,drive=system,serial=warm-test",
                "-drive", f"if=none,id=cache,file={directory}/cache.raw,format=raw",
                "-device", "virtio-blk-pci,drive=cache,disable-legacy=on",
                "-device", "virtio-net-pci,disable-legacy=on",
                "-serial", "file:serial.log"]
     if protect:
-        at = command.index("nvme,drive=system,serial=warm-test")
-        del command[at - 3:at + 1]
         command[command.index("virtio-net-pci,disable-legacy=on")] += ",netdev=peer"
         command += ["-netdev", "user,id=peer,restrict=on,hostfwd=tcp:127.0.0.1:0-:8000"]
         checkpoint.provision(command, directory)
@@ -145,6 +143,9 @@ def run_guest(directory, cpus, protect=False):
                         if protect:
                             probe_owner(directory, device, generation)
                         if protect and generation == 0:
+                            # KVM takes a restored TSC within one second of the reset
+                            # value for vCPU synchronization and drops it.
+                            time.sleep(1.5)
                             # Kill the publisher without closing the transaction.
                             child = os.fork()
                             if child == 0:
@@ -154,7 +155,8 @@ def run_guest(directory, cpus, protect=False):
                                         point.begin(json.loads(receipt.read_text()))
                                         replace.publish(mailbox, candidate(1), 0, False)
                                         os._exit(61)
-                                except BaseException:
+                                except BaseException as error:
+                                    print(f"publisher stopped: {error}", flush=True)
                                     os._exit(2)
                             if os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) != 61:
                                 raise RuntimeError("publisher did not reach its crash point")
@@ -199,7 +201,10 @@ def run_guest(directory, cpus, protect=False):
             if guest.poll() is None:
                 guest.kill()
             print((directory / "serial.log").read_text(errors="replace"), file=sys.stderr)
-    if protect and (restored != {1, 2} or (directory / "serial.log").read_text().count("WARM_CACHE_VERIFIED") != 22):
+    log = (directory / "serial.log").read_text()
+    # 21 cold or warm entries and two retries. A restored owner never starts its disk again.
+    if protect and (restored != {1, 2} or log.count("WARM_CACHE_VERIFIED") != 22
+                    or log.count("ROLE_NVME_READY") != 23):
         raise RuntimeError("missing resumed device checks")
     if result != (0 if protect else 33) or [r["generation"] for r in rows] != list(range(21)):
         raise RuntimeError(f"unexpected guest exit {result} after {len(rows)} entries")

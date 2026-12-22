@@ -10,10 +10,23 @@ import subprocess
 import tempfile
 
 
+def unsupported(command):
+    """Name a device refused before boot. blocked() asks the running QEMU about the rest."""
+    for arg in command:
+        driver, *options = arg.split(',')
+        if driver.startswith('vfio-'):
+            return 'a VFIO device keeps state that QEMU cannot save'
+        # QEMU saves one namespace, created by the controller's own drive.
+        # Saving a controller without one crashes QEMU 11.2.
+        if driver == 'nvme-ns' or driver == 'nvme' and not any(o.startswith('drive=') for o in options):
+            return 'an NVMe controller needs its own drive= and no other namespace'
+    return None
+
+
 def provision(command, root):
     """Leave immutable disks untouched. Preserve writable outputs in qcow2."""
-    if any(arg.startswith(('vfio-', 'nvme,')) for arg in command):
-        raise ValueError('device has no verified snapshot support')
+    if reason := unsupported(command):
+        raise ValueError(reason)
     overlays = {}
     for i, option in enumerate(command):
         if option != '-drive':
@@ -89,6 +102,12 @@ def monitor(endpoint, device, timeout):
             yield call
 
 
+def blocked(call):
+    """Ask QEMU, not its version, which device state it cannot save."""
+    reasons = call('query-migrate').get('blocked-reasons')
+    return 'QEMU cannot save this guest: ' + '; '.join(reasons) if reasons else None
+
+
 class Checkpoint:
     """The mailbox lock serializes the snapshot, control receipt and image."""
     def __init__(self, call, path, status):
@@ -104,6 +123,8 @@ class Checkpoint:
     def begin(self, current):
         if 'undo' in current:
             raise RuntimeError('commit or roll back the previous change first')
+        if reasons := blocked(self.call):
+            raise RuntimeError(reasons)
         if not self.call('query-status')['running']:
             raise RuntimeError('guest is not running')
         validate(self.status(), current['generation'])
